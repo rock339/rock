@@ -1,0 +1,750 @@
+openapi: 3.0.3
+info:
+  title: rock control API
+  version: 0.1.0
+  description: |
+    rock 实现的 api-standardize v1 子集。所有受保护端点都接受
+    `Authorization: Bearer <session-or-api-token>`；浏览器控制台使用
+    HttpOnly 会话 cookie，写请求必须带 `X-CSRF-Token`（值等于
+    `rock_csrf` cookie）。错误统一返回
+    `{"error":{"code","message","details"}}`。
+
+    SSE 端点（`/events`、`/logs`、`/dns/log?follow=1`）也接受
+    `?token=`，因为 EventSource 不能设置请求头。
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+  - cookieAuth: []
+tags:
+  - name: discovery
+  - name: auth
+  - name: runtime
+  - name: config
+  - name: dns
+  - name: observability
+  - name: settings
+paths:
+  /api:
+    get:
+      tags: [discovery]
+      security: []
+      summary: 发现 API、认证模式与能力
+      responses:
+        '200':
+          description: discovery
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  api: { type: string }
+                  version: { type: string }
+                  auth:
+                    type: object
+                    properties:
+                      mode: { type: string, enum: [password, token, open] }
+                      setup_required: { type: boolean }
+                      anonymous_loopback: { type: boolean }
+                      session_cookie: { type: string }
+                      csrf_header: { type: string }
+                  capabilities: { $ref: '#/components/schemas/Capabilities' }
+  /healthz:
+    get:
+      tags: [discovery]
+      security: []
+      summary: 无鉴权存活检查
+      responses:
+        '200': { description: ok }
+  /api/openapi.yaml:
+    get:
+      tags: [discovery]
+      security: []
+      summary: 本文件
+      responses:
+        '200':
+          description: OpenAPI 文档
+          content:
+            application/yaml:
+              schema: { type: string }
+  /api/v1/auth/setup:
+    post:
+      tags: [auth]
+      security: []
+      summary: 首次启动创建管理员（仅 loopback/内网）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, minLength: 8 }
+      responses:
+        '201':
+          description: 已创建，返回一次性恢复码和会话
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+                  recovery_code: { type: string }
+                  token: { type: string }
+                  csrf: { type: string }
+                  expires_at: { type: integer }
+        '403': { $ref: '#/components/responses/PermissionDenied' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      security: []
+      summary: 密码登录并创建会话
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+      responses:
+        '200':
+          description: 登录成功，设置 rock_session/rock_csrf cookie
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+                  token: { type: string }
+                  csrf: { type: string }
+                  expires_at: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /api/v1/auth/recover:
+    post:
+      tags: [auth]
+      security: []
+      summary: 用一次性恢复码重置密码（仅 loopback/内网）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, recovery_code, new_password]
+              properties:
+                username: { type: string }
+                recovery_code: { type: string }
+                new_password: { type: string, minLength: 8 }
+      responses:
+        '200':
+          description: 已重置，返回新的恢复码
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+                  recovery_code: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /api/v1/auth/me:
+    get:
+      tags: [auth]
+      summary: 当前主体
+      responses:
+        '200':
+          description: principal
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  scope: { type: string }
+                  via: { type: string }
+                  user: { $ref: '#/components/schemas/User' }
+                  csrf: { type: string }
+                  session_id: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      summary: 吊销当前会话
+      responses:
+        '204': { description: 已退出 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/password:
+    post:
+      tags: [auth]
+      summary: 修改密码并吊销其他会话
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string }
+                new_password: { type: string, minLength: 8 }
+      responses:
+        '200': { description: 已修改 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/auth/recovery-code:
+    post:
+      tags: [auth]
+      summary: 重新生成恢复码（需要当前密码）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string }
+      responses:
+        '200':
+          description: 新恢复码（仅显示一次）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recovery_code: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/sessions:
+    get:
+      tags: [auth]
+      summary: 当前账户的会话列表
+      responses:
+        '200':
+          description: 会话
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Session' }
+    delete:
+      tags: [auth]
+      summary: 吊销除当前会话外的全部会话
+      responses:
+        '200': { description: ok }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/sessions/{id}:
+    delete:
+      tags: [auth]
+      summary: 吊销指定会话
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: 已吊销 }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/health:
+    get:
+      tags: [runtime]
+      summary: 健康与运行时长
+      responses:
+        '200': { description: ok }
+  /api/v1/version:
+    get:
+      tags: [runtime]
+      summary: 版本与配置 revision
+      responses:
+        '200': { description: ok }
+  /api/v1/capabilities:
+    get:
+      tags: [runtime]
+      summary: 能力表
+      responses:
+        '200':
+          description: capabilities
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Capabilities' }
+  /api/v1/runtime:
+    get:
+      tags: [runtime]
+      summary: 运行时信息
+      responses:
+        '200': { description: ok }
+  /api/v1/runtime/memory:
+    get:
+      tags: [runtime]
+      summary: 进程内存
+      responses:
+        '200': { description: ok }
+  /api/v1/runtime/outbounds:
+    get:
+      tags: [runtime]
+      summary: 出站与组
+      responses:
+        '200': { description: ok }
+  /api/v1/datapath:
+    get:
+      tags: [runtime]
+      summary: 数据面状态
+      responses:
+        '200': { description: ok }
+  /api/v1/config:
+    get:
+      tags: [config]
+      summary: 配置源与当前内容
+      responses:
+        '200': { description: ok }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+  /api/v1/config/sources/{id}:
+    get:
+      tags: [config]
+      summary: 读取配置源（当前仅 main）
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, enum: [main] } }
+      responses:
+        '200': { description: ok }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [config]
+      summary: 写入配置源并热重载（需要 config_write）
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, enum: [main] } }
+        - { name: If-Match, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            schema: { type: string }
+      responses:
+        '200':
+          description: 已应用
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  revision: { type: string }
+                  applied: { type: boolean }
+        '403': { $ref: '#/components/responses/PermissionDenied' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/config/validate:
+    post:
+      tags: [config]
+      summary: 校验配置内容（不写入）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content: { type: string }
+                source: { type: string }
+      responses:
+        '200': { description: 校验通过 }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/operations/reload:
+    post:
+      tags: [config]
+      summary: 重新读取配置并热重载
+      responses:
+        '200':
+          description: 操作记录
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Operation' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+  /api/v1/operations/{id}:
+    get:
+      tags: [config]
+      summary: 查询最近一次操作
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: 操作
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Operation' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/rules:
+    get:
+      tags: [config]
+      summary: 编译后的规则、LPM 与域名位图
+      responses:
+        '200': { description: ok }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+  /api/v1/routing/trace:
+    post:
+      tags: [config]
+      summary: 只计算路由结果，不发起连接
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sip, dip]
+              properties:
+                sip: { type: string }
+                dip: { type: string }
+                sport: { type: integer }
+                dport: { type: integer }
+                proto: { type: string, enum: [tcp, udp] }
+      responses:
+        '200': { description: 决策结果 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /api/v1/connections:
+    get:
+      tags: [observability]
+      summary: 活动连接（分页）
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        '200': { description: ok }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+  /api/v1/connections/{id}:
+    delete:
+      tags: [observability]
+      summary: 关闭连接（v1 未实现）
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '501': { $ref: '#/components/responses/NotImplemented' }
+  /api/v1/dns/cache:
+    get:
+      tags: [dns]
+      summary: DNS 缓存
+      responses:
+        '200': { description: ok }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+    delete:
+      tags: [dns]
+      summary: 清空 DNS 缓存
+      responses:
+        '200': { description: 返回 flushed }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+  /api/v1/dns/query:
+    post:
+      tags: [dns]
+      summary: 执行一次 DNS 查询
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                type: { type: string }
+                upstream: { type: string }
+      responses:
+        '200': { description: 应答 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+  /api/v1/dns/log:
+    get:
+      tags: [dns]
+      summary: 最近 DNS 查询；follow=1 时改为 SSE
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 200 } }
+        - { name: follow, in: query, schema: { type: string, enum: ['1'] } }
+      responses:
+        '200':
+          description: JSON 列表或 text/event-stream
+          content:
+            application/json:
+              schema: { type: object }
+            text/event-stream:
+              schema: { type: string }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+  /api/v1/dns/upstreams:
+    get:
+      tags: [dns]
+      summary: DNS 上游清单
+      responses:
+        '200': { description: ok }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+  /api/v1/events:
+    get:
+      tags: [observability]
+      summary: 服务事件 SSE
+      responses:
+        '200':
+          description: text/event-stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+  /api/v1/logs:
+    get:
+      tags: [observability]
+      summary: 进程日志 SSE（重放最近 512 条）
+      parameters:
+        - { name: level, in: query, schema: { type: string, enum: [debug, info, warn, error] } }
+      responses:
+        '200':
+          description: text/event-stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+  /api/v1/audit:
+    get:
+      tags: [observability]
+      summary: 审计日志（分页）
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, maximum: 200, default: 50 } }
+        - { name: before, in: query, schema: { type: integer } }
+        - { name: action, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/AuditRecord' }
+                  next_cursor: { type: string }
+  /api/v1/settings:
+    get:
+      tags: [settings]
+      summary: 运行时设置
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Settings' }
+    put:
+      tags: [settings]
+      summary: 更新设置（部分字段）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SettingsUpdate' }
+      responses:
+        '200':
+          description: 更新后的设置
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Settings' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/tokens:
+    get:
+      tags: [auth]
+      summary: 列出 API token
+      responses:
+        '200': { description: ok }
+    post:
+      tags: [auth]
+      summary: 创建 API token（明文只返回一次）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                scope: { type: string, enum: [read, write, admin] }
+      responses:
+        '201': { description: 已创建 }
+        '403': { $ref: '#/components/responses/PermissionDenied' }
+  /api/v1/tokens/{id}:
+    delete:
+      tags: [auth]
+      summary: 吊销 API token
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: 已吊销 }
+        '404': { $ref: '#/components/responses/NotFound' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 会话 token 或 API token
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: rock_session
+  schemas:
+    Capabilities:
+      type: object
+      properties:
+        config_write: { type: boolean }
+        config_sources: { type: boolean }
+        datapath: { type: string }
+        dns: { type: boolean }
+        connections: { type: boolean }
+        accounts: { type: boolean }
+        tokens: { type: boolean }
+        settings: { type: boolean }
+        audit: { type: boolean }
+        events: { type: boolean }
+        logs: { type: boolean }
+        routing_trace: { type: boolean }
+        web_ui: { type: boolean }
+        fakeip: { type: boolean }
+        config_revision: { type: string }
+    User:
+      type: object
+      properties:
+        id: { type: integer }
+        username: { type: string }
+        role: { type: string }
+        must_change: { type: boolean }
+        created_at: { type: integer }
+    Session:
+      type: object
+      properties:
+        id: { type: string }
+        current: { type: boolean }
+        created_at: { type: integer }
+        last_seen: { type: integer }
+        expires_at: { type: integer }
+        ip: { type: string }
+        user_agent: { type: string }
+    AuditRecord:
+      type: object
+      properties:
+        id: { type: integer }
+        ts: { type: integer }
+        actor: { type: string }
+        action: { type: string }
+        target: { type: string }
+        detail: { type: string }
+        ip: { type: string }
+    Operation:
+      type: object
+      properties:
+        id: { type: string }
+        kind: { type: string }
+        status: { type: string, enum: [running, done, failed] }
+        error: { type: string }
+        revision: { type: string }
+        started_at: { type: integer }
+        ended_at: { type: integer }
+    Settings:
+      type: object
+      properties:
+        auth:
+          type: object
+          properties:
+            login_max_failures: { type: integer }
+            lockout_seconds: { type: integer }
+            session_ttl_hours: { type: integer }
+        dns:
+          type: object
+          properties:
+            upstreams:
+              type: object
+              additionalProperties: { type: string }
+        groups:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              members:
+                type: array
+                items: { type: string }
+              policy: { type: string, enum: [select, fixed, min, min_moving_avg, random] }
+        restart_required:
+          type: array
+          items: { type: string }
+    SettingsUpdate:
+      type: object
+      properties:
+        auth:
+          type: object
+          properties:
+            login_max_failures: { type: integer }
+            lockout_seconds: { type: integer }
+            session_ttl_hours: { type: integer }
+        dns:
+          type: object
+          properties:
+            upstreams:
+              type: object
+              additionalProperties: { type: string }
+        groups:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              members:
+                type: array
+                items: { type: string }
+              policy: { type: string }
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+            details: { type: object, nullable: true }
+  responses:
+    BadRequest:
+      description: invalid_argument
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: authentication_required
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PermissionDenied:
+      description: permission_denied
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: resource_not_found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: state_conflict
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ValidationFailed:
+      description: validation_failed
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RateLimited:
+      description: rate_limited，带 Retry-After
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotImplemented:
+      description: capability_not_supported
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

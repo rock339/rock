@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    install -d -m 0755 /etc/rock
+    install -d -m 0700 /var/lib/rock
+    if [ -f /etc/rock/config.conf ]; then
+        chmod 0640 /etc/rock/config.conf
+    fi
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl --system >/dev/null 2>&1 || true
+    fi
+fi
+
+#DEBHELPER#
+
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now rock.service >/dev/null 2>&1 || true
+fi
+
+exit 0

@@ -1,0 +1,19 @@
+#!/usr/bin/make -f
+export CGO_ENABLED=0
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(MAKE) build VERSION=$(shell cat VERSION)
+
+override_dh_auto_test:
+	$(MAKE) test
+
+override_dh_auto_install:
+	# Files are installed by debian/install; the upstream Makefile has no
+	# install target.
+	true
+
+override_dh_auto_clean:
+	rm -rf bin

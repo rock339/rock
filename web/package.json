@@ -1,0 +1,14 @@
+{
+  "name": "rock-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "rock web console assets (no build step; Vue is vendored)",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "e2e": "node e2e/smoke.mjs"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^23.11.1"
+  }
+}

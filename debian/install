@@ -1,0 +1,3 @@
+bin/rock usr/bin
+debian/config.conf etc/rock
+debian/90-rock.conf etc/sysctl.d

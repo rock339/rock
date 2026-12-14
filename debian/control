@@ -1,0 +1,22 @@
+Source: rock
+Section: net
+Priority: optional
+Maintainer: rock maintainers <rock-maintainers@example.invalid>
+Build-Depends: debhelper-compat (= 13), golang-go (>= 2:1.23~), make
+Standards-Version: 4.7.0
+Homepage: https://github.com/rockproxy/rock
+Rules-Requires-Root: no
+
+Package: rock
+Architecture: any
+Depends: ${misc:Depends}, ca-certificates, iproute2
+Recommends: nftables
+Description: eBPF transparent traffic splitter with DNS-based routing
+ rock redirects traffic with tc/eBPF, splits it by destination IP, domain
+ bitmap and port rules, and relays it through direct, SOCKS5 or Shadowsocks
+ 2022 outbounds. DNS interception, caching, request/response routing and
+ realip domain projection are included.
+ .
+ The package ships a single binary with an embedded web console, a systemd
+ unit, an example configuration at /etc/rock/config.conf and the documented
+ sysctl settings needed by a gateway.

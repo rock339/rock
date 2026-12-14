@@ -1,0 +1,7 @@
+/bin/
+/dist/
+/build/
+*.test
+coverage.out
+/web/node_modules/
+/rock-state/
