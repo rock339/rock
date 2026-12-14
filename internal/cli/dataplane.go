@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
+	"time"
 
 	"github.com/rockproxy/rock/internal/compiler"
 	"github.com/rockproxy/rock/internal/config"
 	"github.com/rockproxy/rock/internal/ctrl"
 	"github.com/rockproxy/rock/internal/datapath"
+	"github.com/rockproxy/rock/internal/dns"
+	"github.com/rockproxy/rock/internal/domain"
 	"github.com/rockproxy/rock/internal/netns"
 	"github.com/rockproxy/rock/internal/proxy"
 	"github.com/rockproxy/rock/pkg/ebpfabi"
@@ -26,6 +30,7 @@ type dpHandle struct {
 	Manager   *ctrl.Manager
 	Router    *proxy.Router
 	Relay     *proxy.Relay
+	DNS       *dns.Handler
 	Listeners *netns.Listeners
 	Setup     *netns.Setup
 	cancel    context.CancelFunc
@@ -157,11 +162,47 @@ func startDataplane(ctx context.Context, cfg *config.Config, art *compiler.Artif
 		return fail(fmt.Errorf("udp tproxy source: %w", err))
 	}
 	src.Listen = setup.ListenTransparent
+	upstreams := map[string]dns.Upstream{}
+	names := map[string]bool{}
+	for name, raw := range cfg.DNS.Upstreams {
+		up, err := dns.NewUpstream(name, raw)
+		if err != nil {
+			return fail(err)
+		}
+		upstreams[name] = up
+		names[name] = true
+	}
+	dnsRouting, err := dns.BuildRouting(cfg, names)
+	if err != nil {
+		return fail(err)
+	}
+	matcher, err := domain.Build(art.Domains)
+	if err != nil {
+		return fail(err)
+	}
+	dh := &dns.Handler{
+		Routing:    dnsRouting,
+		Cache:      dns.NewCache(cfg.DNS.MaxSize),
+		Matcher:    matcher,
+		Upstreams:  upstreams,
+		Optimistic: time.Duration(cfg.DNS.OptimisticTTL) * time.Second,
+		StaleReply: uint32(cfg.DNS.StaleReplyTTL),
+		Log:        logf,
+	}
+	if p, ok := b.(interface {
+		UpdateDomainBitmap(netip.Addr, [32]uint32) error
+	}); ok {
+		dh.Projector = p
+	}
+	h.DNS = dh
+
 	relayCtx, cancel := context.WithCancel(ctx)
 	h.cancel = cancel
 	h.Relay = &proxy.Relay{
 		TCP:      listeners.TCP4,
+		TCP6:     listeners.TCP6,
 		UDP:      src,
+		DNS:      dh,
 		Resolver: router,
 		Log:      logf,
 	}
@@ -179,5 +220,11 @@ func (h *dpHandle) Update(ctx context.Context, a *compiler.Artifact) error {
 		return err
 	}
 	h.Router.SetArtifact(a)
+	if h.DNS != nil {
+		if m, err := domain.Build(a.Domains); err == nil {
+			h.DNS.SetMatcher(m)
+			h.DNS.Reproject()
+		}
+	}
 	return nil
 }

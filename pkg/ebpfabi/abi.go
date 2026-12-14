@@ -18,6 +18,7 @@ const (
 	MapScratch    = "rock_scratch"
 	MapRedirect   = "rock_redirect_track"
 	MapListenSock = "rock_listen_sock"
+	MapDomainBits = "rock_domain_bitmap"
 )
 
 // Program names.
@@ -161,6 +162,15 @@ type RedirectEntry struct {
 	Pad        [3]byte
 	LastSeenNS uint64
 }
+
+// DomainKey addresses one domain bitmap.
+type DomainKey struct {
+	Slot uint32
+	Addr [16]byte
+}
+
+// DomainBitmap has one bit per rule; bit i is rule i's domain match set.
+type DomainBitmap [32]uint32
 
 // LPMKey is the key layout of every LPM trie. For IPv4 the address is
 // v4-mapped into Data[12:16] and PrefixLen is 96+mask.

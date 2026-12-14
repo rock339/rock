@@ -126,6 +126,15 @@ struct rock_redirect_entry {
 	__u64 last_seen_ns;
 } __attribute__((packed));
 
+struct rock_domain_key {
+	__u32 slot;
+	__u8 addr[16];
+} __attribute__((packed));
+
+struct rock_domain_bitmap {
+	__u32 bits[32];
+} __attribute__((packed));
+
 struct rock_lpm_key {
 	__u32 prefixlen;
 	__u8 data[16];
@@ -196,6 +205,14 @@ struct {
 } rock_redirect_track SEC(".maps");
 
 struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 32768);
+	__type(key, struct rock_domain_key);
+	__type(value, struct rock_domain_bitmap);
+} rock_domain_bitmap SEC(".maps");
+
+struct {
 	__uint(type, BPF_MAP_TYPE_SOCKMAP);
 	__uint(max_entries, 3);
 	__type(key, __u32);
@@ -263,7 +280,7 @@ static __always_inline int lpm_match(struct route_ctx *ctx, __u32 lpm_index,
 }
 
 static __always_inline int evaluate(struct route_ctx *ctx,
-				    struct rock_match_set *ms)
+				    struct rock_match_set *ms, __u32 index)
 {
 	switch (ms->type) {
 	case MATCH_IP_SET:
@@ -284,6 +301,18 @@ static __always_inline int evaluate(struct route_ctx *ctx,
 		return (ms->flags & ctx->l4proto) != 0;
 	case MATCH_IPVERSION:
 		return (ms->flags & ctx->ipver) != 0;
+	case MATCH_DOMAIN: {
+		struct rock_domain_key dk = {};
+		dk.slot = ctx->slot;
+		__builtin_memcpy(dk.addr, ctx->dip, 16);
+		struct rock_domain_bitmap *bm = bpf_map_lookup_elem(&rock_domain_bitmap, &dk);
+		if (!bm)
+			return 0;
+		__u32 word = index >> 5;
+		if (word >= 32)
+			return 0;
+		return (bm->bits[word] >> (index & 31)) & 1;
+	}
 	case MATCH_FALLBACK:
 		return 1;
 	default:
@@ -307,7 +336,7 @@ static long route_cb(__u32 index, void *data)
 		return 1;
 
 	if (!(ctx->state & (STATE_GOOD | STATE_BAD))) {
-		if (evaluate(ctx, ms))
+		if (evaluate(ctx, ms, index))
 			ctx->state |= STATE_GOOD;
 	}
 
@@ -406,7 +435,7 @@ static __always_inline int redirect_to_rock0(struct __sk_buff *skb,
 
 static __always_inline int apply_result(struct __sk_buff *skb, __s64 result,
 					struct rock_tuple *t,
-					struct ethhdr *eth, int egress)
+					struct ethhdr *eth, int egress, int is_dns)
 {
 	if (result < 0) {
 		bump(STAT_NO_MATCH);
@@ -414,6 +443,11 @@ static __always_inline int apply_result(struct __sk_buff *skb, __s64 result,
 	}
 	__u8 out = (__u8)(result & 0xff);
 	__u32 mark = (__u32)((result >> 8) & 0xffffffff);
+	__u8 must = (__u8)((result >> 40) & 1);
+	if (out == OUTBOUND_DIRECT && is_dns && !must) {
+		/* DNS must reach userspace even when the rule says direct. */
+		return redirect_to_rock0(skb, t, eth, egress);
+	}
 	if (out == OUTBOUND_DIRECT) {
 		skb->mark = mark;
 		bump(STAT_DIRECT);
@@ -505,13 +539,17 @@ static __always_inline int handle(struct __sk_buff *skb, int egress)
 		return TC_ACT_OK;
 	}
 
+	int is_dns = t.dport == bpf_htons(53) &&
+		     (t.l4proto == IPPROTO_TCP || t.l4proto == IPPROTO_UDP);
+
 	struct rock_conn_state *st = bpf_map_lookup_elem(&rock_conn_state, &t);
 	if (st) {
 		st->last_seen_ns = bpf_ktime_get_ns();
 		bump(STAT_CONN_REUSED);
 		return apply_result(skb,
-				    (__s64)st->outbound | ((__s64)st->mark << 8),
-				    &t, &eth, egress);
+				    (__s64)st->outbound | ((__s64)st->mark << 8) |
+					    ((__s64)st->must << 40),
+				    &t, &eth, egress, is_dns);
 	}
 
 	__s64 result = route(&t, ipver);
@@ -529,7 +567,7 @@ static __always_inline int handle(struct __sk_buff *skb, int egress)
 		if (bpf_map_update_elem(&rock_conn_state, &t, &ns, BPF_NOEXIST))
 			bump(STAT_CONN_OVERFLOW);
 	}
-	return apply_result(skb, result, &t, &eth, egress);
+	return apply_result(skb, result, &t, &eth, egress, is_dns);
 
 parse_error:
 	bump(STAT_PARSE_ERROR);

@@ -129,3 +129,99 @@ func TestRelayUDP(t *testing.T) {
 		t.Fatal("timeout")
 	}
 }
+
+type fakeDNS struct {
+	udpCalls int
+	tcpCalls int
+}
+
+func (f *fakeDNS) HandleUDP(payload []byte, client, dst netip.AddrPort) []byte {
+	f.udpCalls++
+	return append([]byte("dns:"), payload...)
+}
+func (f *fakeDNS) HandleTCP(ctx context.Context, conn net.Conn, client, dst netip.AddrPort) {
+	f.tcpCalls++
+	defer conn.Close()
+	var l [2]byte
+	if _, err := io.ReadFull(conn, l[:]); err != nil {
+		return
+	}
+	n := int(l[0])<<8 | int(l[1])
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		return
+	}
+	resp := append([]byte("tcp:"), buf...)
+	out := append([]byte{byte(len(resp) >> 8), byte(len(resp))}, resp...)
+	conn.Write(out)
+}
+
+func TestRelayDNSIntercept(t *testing.T) {
+	src := netip.MustParseAddrPort("127.0.0.1:40000")
+	dst := netip.MustParseAddrPort("127.0.0.1:53")
+	fake := newFakeUDP(src, dst)
+	fd := &fakeDNS{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &Relay{UDP: fake, DNS: fd, Resolver: fixedResolver{d: outbound.NewDirect(0), target: "127.0.0.1:9"}}
+	go r.Serve(ctx)
+	fake.in <- []byte("query")
+	select {
+	case got := <-fake.out:
+		if string(got) != "dns:query" || fd.udpCalls != 1 {
+			t.Fatalf("got %q calls=%d", got, fd.udpCalls)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2 := &Relay{TCP: ln, DNS: fd, Dst: func(net.Conn) netip.AddrPort {
+		return netip.MustParseAddrPort("192.0.2.1:53")
+	}, Resolver: fixedResolver{d: outbound.NewDirect(0), target: "127.0.0.1:9"}}
+	go r2.Serve(ctx)
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write([]byte{0, 3, 'a', 'b', 'c'})
+	var l [2]byte
+	io.ReadFull(c, l[:])
+	n := int(l[0])<<8 | int(l[1])
+	buf := make([]byte, n)
+	io.ReadFull(c, buf)
+	if string(buf) != "tcp:abc" || fd.tcpCalls != 1 {
+		t.Fatalf("tcp got %q calls=%d", buf, fd.tcpCalls)
+	}
+}
+
+func TestRelayTCP6(t *testing.T) {
+	echo, closeEcho := echoServer(t)
+	defer closeEcho()
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &Relay{TCP6: ln, Resolver: fixedResolver{d: outbound.NewDirect(0), target: echo}}
+	go r.Serve(ctx)
+	c, err := net.Dial("tcp6", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	c.Write([]byte("v6"))
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(c, buf); err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != "v6" {
+		t.Fatalf("echo = %q", buf)
+	}
+}

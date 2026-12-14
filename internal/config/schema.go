@@ -42,6 +42,8 @@ type DNS struct {
 	ResponseRules    []Rule
 	ResponseFallback string
 	Optimistic       bool
+	OptimisticTTL    int
+	StaleReplyTTL    int
 	MaxSize          int
 	FakeIP           bool
 }
@@ -82,9 +84,11 @@ func Defaults() Config {
 			ConnStateSize:   DefaultConnStates(),
 		},
 		DNS: DNS{
-			Mode:       "realip",
-			Optimistic: true,
-			MaxSize:    8192,
+			Mode:          "realip",
+			Optimistic:    true,
+			OptimisticTTL: 60,
+			StaleReplyTTL: 30,
+			MaxSize:       8192,
 		},
 		API: API{Listen: "127.0.0.1:9527", UI: true},
 	}
@@ -221,6 +225,12 @@ func decodeDNS(b *Block, cfg *Config, files []*File) error {
 			return err
 		}
 		if cfg.DNS.MaxSize, err = cb.integer("max_size", cfg.DNS.MaxSize); err != nil {
+			return err
+		}
+		if cfg.DNS.OptimisticTTL, err = cb.integer("optimistic_ttl", cfg.DNS.OptimisticTTL); err != nil {
+			return err
+		}
+		if cfg.DNS.StaleReplyTTL, err = cb.integer("stale_reply_ttl", cfg.DNS.StaleReplyTTL); err != nil {
 			return err
 		}
 	}

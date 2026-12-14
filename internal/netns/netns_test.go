@@ -38,8 +38,8 @@ func TestUpStopsOnError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "permission denied") {
 		t.Fatalf("err = %v", err)
 	}
-	if len(ran) != 1 {
-		t.Fatalf("ran %d commands, want 1", len(ran))
+	if len(ran) < 3 {
+		t.Fatalf("ran %d commands, want pre-clean + failing add", len(ran))
 	}
 }
 
@@ -57,7 +57,7 @@ func TestUpSkipsIPv6Failures(t *testing.T) {
 	if err := s.Up(); err != nil {
 		t.Fatal(err)
 	}
-	if n != len(s.Plan()) {
-		t.Fatalf("ran %d, want %d", n, len(s.Plan()))
+	if n != len(s.Plan())+2 {
+		t.Fatalf("ran %d, want %d", n, len(s.Plan())+2)
 	}
 }

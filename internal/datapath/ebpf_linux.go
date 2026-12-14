@@ -23,14 +23,15 @@ type EBPF struct {
 	links []link.Link
 	opts  Options
 
-	rules     *ebpf.Map
-	rulesMeta *ebpf.Map
-	active    *ebpf.Map
-	lpm       *ebpf.Map
-	conn      *ebpf.Map
-	stats     *ebpf.Map
-	redirect  *ebpf.Map
-	listen    *ebpf.Map
+	rules      *ebpf.Map
+	rulesMeta  *ebpf.Map
+	active     *ebpf.Map
+	lpm        *ebpf.Map
+	conn       *ebpf.Map
+	stats      *ebpf.Map
+	redirect   *ebpf.Map
+	listen     *ebpf.Map
+	domainBits *ebpf.Map
 	// innerMax/innerFlags mirror the LPM template in the object. Map-in-map
 	// requires every inner map to match the template exactly.
 	innerMax   uint32
@@ -86,6 +87,7 @@ func (b *EBPF) Load(ctx context.Context, opts Options) error {
 	b.stats = coll.Maps[ebpfabi.MapStats]
 	b.redirect = coll.Maps[ebpfabi.MapRedirect]
 	b.listen = coll.Maps[ebpfabi.MapListenSock]
+	b.domainBits = coll.Maps[ebpfabi.MapDomainBits]
 	b.innerMax = ebpfabi.MaxLPMEntries
 	b.innerFlags = unix.BPF_F_NO_PREALLOC
 	if spec.Maps[ebpfabi.MapLPM] != nil && spec.Maps[ebpfabi.MapLPM].InnerMap != nil {
@@ -93,7 +95,7 @@ func (b *EBPF) Load(ctx context.Context, opts Options) error {
 		b.innerMax = tpl.MaxEntries
 		b.innerFlags = tpl.Flags
 	}
-	for _, name := range []string{ebpfabi.MapRules, ebpfabi.MapRulesMeta, ebpfabi.MapActiveSlot, ebpfabi.MapLPM, ebpfabi.MapRedirect, ebpfabi.MapListenSock} {
+	for _, name := range []string{ebpfabi.MapRules, ebpfabi.MapRulesMeta, ebpfabi.MapActiveSlot, ebpfabi.MapLPM, ebpfabi.MapRedirect, ebpfabi.MapListenSock, ebpfabi.MapDomainBits} {
 		if coll.Maps[name] == nil {
 			coll.Close()
 			return fmt.Errorf("object is missing map %q", name)
@@ -253,6 +255,27 @@ func (b *EBPF) Detach(ctx context.Context) error {
 	}
 	b.links = nil
 	return first
+}
+
+// UpdateDomainBitmap writes the domain bitmap for ip into the active slot.
+func (b *EBPF) UpdateDomainBitmap(ip netip.Addr, bitmap [32]uint32) error {
+	if b.domainBits == nil {
+		return ErrUnavailable
+	}
+	slot, err := b.ActiveSlot(context.Background())
+	if err != nil {
+		return err
+	}
+	var key ebpfabi.DomainKey
+	key.Slot = slot
+	if ip.Is4() {
+		a := ip.As4()
+		copy(key.Addr[12:], a[:])
+	} else {
+		a := ip.As16()
+		copy(key.Addr[:], a[:])
+	}
+	return b.domainBits.Update(key, ebpfabi.DomainBitmap(bitmap), ebpf.UpdateAny)
 }
 
 // SetTCPListener publishes a listening socket into rock_listen_sock.

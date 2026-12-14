@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/netip"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,7 +27,20 @@ type Artifact struct {
 	Outbounds map[string]uint8   `json:"outbounds"`
 	Rules     []ebpfabi.MatchSet `json:"-"`
 	LPM       []LPMSet           `json:"lpm"`
-	Warnings  []string           `json:"warnings,omitempty"`
+	// Domains lists the domain patterns behind every MatchDomainSet. RuleIndex
+	// is also the bitmap bit index used by the kernel.
+	Domains  []DomainSet `json:"domains,omitempty"`
+	Warnings []string    `json:"warnings,omitempty"`
+}
+
+type DomainPattern struct {
+	Kind  string `json:"kind"` // suffix, full, keyword, regex
+	Value string `json:"value"`
+}
+
+type DomainSet struct {
+	RuleIndex int             `json:"rule_index"`
+	Patterns  []DomainPattern `json:"patterns"`
 }
 
 // RuleCount returns the number of match sets (including fallback).
@@ -53,9 +67,18 @@ func Compile(cfg *config.Config) (*Artifact, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Pos, err)
 		}
-		sets, lpm, err := compileRule(r, ids[r.Outbound.Name], mark)
+		must := uint8(0)
+		if r.Outbound.Name == "must_direct" {
+			must = 1
+		}
+		sets, lpm, domains, err := compileRule(r, ids[r.Outbound.Name], mark, must)
 		if err != nil {
 			return nil, err
+		}
+		base := len(a.Rules)
+		for _, d := range domains {
+			d.RuleIndex += base
+			a.Domains = append(a.Domains, d)
 		}
 		a.Rules = append(a.Rules, sets...)
 		a.LPM = append(a.LPM, lpm...)
@@ -86,13 +109,14 @@ func Compile(cfg *config.Config) (*Artifact, error) {
 
 func assignOutbounds(cfg *config.Config) (map[string]uint8, error) {
 	known := map[string]uint8{
-		"direct": ebpfabi.OutboundDirect,
-		"block":  ebpfabi.OutboundBlock,
+		"direct":      ebpfabi.OutboundDirect,
+		"must_direct": ebpfabi.OutboundDirect,
+		"block":       ebpfabi.OutboundBlock,
 	}
 	var names []string
 	seen := map[string]bool{}
 	add := func(name string) error {
-		if name == "direct" || name == "block" {
+		if name == "direct" || name == "block" || name == "must_direct" {
 			return fmt.Errorf("outbound name %q is reserved", name)
 		}
 		if seen[name] {
@@ -141,16 +165,21 @@ func assignOutbounds(cfg *config.Config) (map[string]uint8, error) {
 	return known, nil
 }
 
-func compileRule(r config.Rule, outbound uint8, mark uint32) ([]ebpfabi.MatchSet, []LPMSet, error) {
+func compileRule(r config.Rule, outbound uint8, mark uint32, must uint8) ([]ebpfabi.MatchSet, []LPMSet, []DomainSet, error) {
 	if len(r.Conditions) == 0 {
-		return nil, nil, fmt.Errorf("%s: empty rule", r.Pos)
+		return nil, nil, nil, fmt.Errorf("%s: empty rule", r.Pos)
 	}
 	var sets []ebpfabi.MatchSet
 	var lpm []LPMSet
+	var domains []DomainSet
 	for ci, c := range r.Conditions {
-		cs, cl, err := compileCondition(c)
+		cs, cl, doms, err := compileCondition(c)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", c.Pos, err)
+			return nil, nil, nil, fmt.Errorf("%s: %w", c.Pos, err)
+		}
+		for _, d := range doms {
+			d.RuleIndex = len(sets) + d.RuleIndex
+			domains = append(domains, d)
 		}
 		for i := range cs {
 			switch {
@@ -161,32 +190,33 @@ func compileRule(r config.Rule, outbound uint8, mark uint32) ([]ebpfabi.MatchSet
 			default:
 				cs[i].Outbound = outbound
 				cs[i].Mark = mark
+				cs[i].Must = must
 			}
 		}
 		sets = append(sets, cs...)
 		lpm = append(lpm, cl...)
 	}
 	if len(sets) == 0 {
-		return nil, nil, fmt.Errorf("%s: rule produced no match set", r.Pos)
+		return nil, nil, nil, fmt.Errorf("%s: rule produced no match set", r.Pos)
 	}
-	return sets, lpm, nil
+	return sets, lpm, domains, nil
 }
 
-func compileCondition(c config.Condition) ([]ebpfabi.MatchSet, []LPMSet, error) {
+func compileCondition(c config.Condition) ([]ebpfabi.MatchSet, []LPMSet, []DomainSet, error) {
 	name := strings.ToLower(c.Name)
 	switch name {
 	case "domain":
-		return nil, nil, fmt.Errorf("domain() is not part of P1 (planned for P3); remove it or use dip()/dport()")
+		return compileDomain(c)
 	case "pname":
-		return nil, nil, fmt.Errorf("pname() is not part of P1 (planned for P2)")
+		return nil, nil, nil, fmt.Errorf("pname() is not implemented yet")
 	case "dscp":
-		return nil, nil, fmt.Errorf("dscp() is not part of P1 (planned for P2)")
+		return nil, nil, nil, fmt.Errorf("dscp() is not implemented yet")
 	case "mac":
-		return nil, nil, fmt.Errorf("mac() is not part of P1 (planned for P2)")
+		return nil, nil, nil, fmt.Errorf("mac() is not implemented yet")
 	}
 	for _, a := range c.Args {
 		if a.Key != "" {
-			return nil, nil, fmt.Errorf("selector %s: unsupported parameter key %q", name, a.Key)
+			return nil, nil, nil, fmt.Errorf("selector %s: unsupported parameter key %q", name, a.Key)
 		}
 	}
 	switch name {
@@ -199,17 +229,46 @@ func compileCondition(c config.Condition) ([]ebpfabi.MatchSet, []LPMSet, error) 
 	case "ipversion":
 		return compileIPVersion(c)
 	default:
-		return nil, nil, fmt.Errorf("unknown selector %q", c.Name)
+		return nil, nil, nil, fmt.Errorf("unknown selector %q", c.Name)
 	}
 }
 
-func compileIP(c config.Condition, source bool) ([]ebpfabi.MatchSet, []LPMSet, error) {
+func compileDomain(c config.Condition) ([]ebpfabi.MatchSet, []LPMSet, []DomainSet, error) {
+	if len(c.Args) == 0 {
+		return nil, nil, nil, fmt.Errorf("domain() needs at least one pattern")
+	}
+	var pats []DomainPattern
+	for _, a := range c.Args {
+		kind := a.Key
+		if kind == "" {
+			kind = "suffix"
+		}
+		switch kind {
+		case "suffix", "full", "keyword":
+		case "regex":
+			if _, err := regexp.Compile(a.Value); err != nil {
+				return nil, nil, nil, fmt.Errorf("domain(regex: %q): %v", a.Value, err)
+			}
+		default:
+			return nil, nil, nil, fmt.Errorf("domain: unsupported key %q (want suffix/full/keyword/regex)", kind)
+		}
+		val := strings.ToLower(strings.TrimSuffix(a.Value, "."))
+		if strings.HasPrefix(val, "geosite:") || strings.HasPrefix(val, "ext:") {
+			return nil, nil, nil, fmt.Errorf("domain: geosite/ext datasets are not available yet (%q)", a.Value)
+		}
+		pats = append(pats, DomainPattern{Kind: kind, Value: val})
+	}
+	ms := ebpfabi.MatchSet{Type: ebpfabi.MatchDomainSet, Not: boolByte(c.Negated)}
+	return []ebpfabi.MatchSet{ms}, nil, []DomainSet{{Patterns: pats}}, nil
+}
+
+func compileIP(c config.Condition, source bool) ([]ebpfabi.MatchSet, []LPMSet, []DomainSet, error) {
 	typ := ebpfabi.MatchIPSet
 	if source {
 		typ = ebpfabi.MatchSourceIPSet
 	}
 	if len(c.Args) == 0 {
-		return nil, nil, fmt.Errorf("%s() needs at least one address or CIDR", c.Name)
+		return nil, nil, nil, fmt.Errorf("%s() needs at least one address or CIDR", c.Name)
 	}
 	var prefixes []netip.Prefix
 	seen := map[netip.Prefix]bool{}
@@ -227,19 +286,19 @@ func compileIP(c config.Condition, source bool) ([]ebpfabi.MatchSet, []LPMSet, e
 				add(p)
 			}
 		case strings.HasPrefix(strings.ToLower(a.Value), "geoip:"), strings.HasPrefix(strings.ToLower(a.Value), "geosite:"):
-			return nil, nil, fmt.Errorf("%s: geodata %q is not available in P1", c.Name, a.Value)
+			return nil, nil, nil, fmt.Errorf("%s: geodata %q is not available in P1", c.Name, a.Value)
 		case strings.HasPrefix(strings.ToLower(a.Value), "ext:"):
-			return nil, nil, fmt.Errorf("%s: ext datasets are not available in P1", c.Name)
+			return nil, nil, nil, fmt.Errorf("%s: ext datasets are not available in P1", c.Name)
 		default:
 			p, err := parsePrefix(a.Value)
 			if err != nil {
-				return nil, nil, fmt.Errorf("%s: %v", c.Name, err)
+				return nil, nil, nil, fmt.Errorf("%s: %v", c.Name, err)
 			}
 			add(p)
 		}
 	}
 	if len(prefixes) == 0 {
-		return nil, nil, fmt.Errorf("%s() matched no prefix", c.Name)
+		return nil, nil, nil, fmt.Errorf("%s() matched no prefix", c.Name)
 	}
 	sort.Slice(prefixes, func(i, j int) bool {
 		if prefixes[i].Addr() != prefixes[j].Addr() {
@@ -249,7 +308,7 @@ func compileIP(c config.Condition, source bool) ([]ebpfabi.MatchSet, []LPMSet, e
 	})
 	ms := ebpfabi.MatchSet{Type: typ, Not: boolByte(c.Negated), Flags: uint32(len(prefixes))}
 	binary.LittleEndian.PutUint32(ms.Value[0:4], 0) // patched by the datapath writer
-	return []ebpfabi.MatchSet{ms}, []LPMSet{{Prefixes: prefixes}}, nil
+	return []ebpfabi.MatchSet{ms}, []LPMSet{{Prefixes: prefixes}}, nil, nil
 }
 
 var privatePrefixes = []netip.Prefix{
@@ -279,26 +338,26 @@ func parsePrefix(s string) (netip.Prefix, error) {
 	return netip.PrefixFrom(a, a.BitLen()).Masked(), nil
 }
 
-func compilePorts(c config.Condition, source bool) ([]ebpfabi.MatchSet, []LPMSet, error) {
+func compilePorts(c config.Condition, source bool) ([]ebpfabi.MatchSet, []LPMSet, []DomainSet, error) {
 	typ := ebpfabi.MatchPort
 	if source {
 		typ = ebpfabi.MatchSourcePort
 	}
 	if len(c.Args) == 0 {
-		return nil, nil, fmt.Errorf("%s() needs at least one port", c.Name)
+		return nil, nil, nil, fmt.Errorf("%s() needs at least one port", c.Name)
 	}
 	var sets []ebpfabi.MatchSet
 	for _, a := range c.Args {
 		start, end, err := parsePortRange(a.Value)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %v", c.Name, err)
+			return nil, nil, nil, fmt.Errorf("%s: %v", c.Name, err)
 		}
 		ms := ebpfabi.MatchSet{Type: typ, Not: boolByte(c.Negated)}
 		binary.LittleEndian.PutUint16(ms.Value[0:2], start)
 		binary.LittleEndian.PutUint16(ms.Value[2:4], end)
 		sets = append(sets, ms)
 	}
-	return sets, nil, nil
+	return sets, nil, nil, nil
 }
 
 func parsePortRange(s string) (uint16, uint16, error) {
@@ -317,7 +376,7 @@ func parsePortRange(s string) (uint16, uint16, error) {
 	return uint16(p), uint16(p), nil
 }
 
-func compileL4(c config.Condition) ([]ebpfabi.MatchSet, []LPMSet, error) {
+func compileL4(c config.Condition) ([]ebpfabi.MatchSet, []LPMSet, []DomainSet, error) {
 	var mask uint8
 	for _, a := range c.Args {
 		switch strings.ToLower(a.Value) {
@@ -326,17 +385,17 @@ func compileL4(c config.Condition) ([]ebpfabi.MatchSet, []LPMSet, error) {
 		case "udp":
 			mask |= ebpfabi.L4ProtoUDP
 		default:
-			return nil, nil, fmt.Errorf("l4proto: unknown protocol %q (want tcp/udp)", a.Value)
+			return nil, nil, nil, fmt.Errorf("l4proto: unknown protocol %q (want tcp/udp)", a.Value)
 		}
 	}
 	if mask == 0 {
-		return nil, nil, fmt.Errorf("l4proto() needs tcp or udp")
+		return nil, nil, nil, fmt.Errorf("l4proto() needs tcp or udp")
 	}
 	ms := ebpfabi.MatchSet{Type: ebpfabi.MatchL4Proto, Not: boolByte(c.Negated), Flags: uint32(mask)}
-	return []ebpfabi.MatchSet{ms}, nil, nil
+	return []ebpfabi.MatchSet{ms}, nil, nil, nil
 }
 
-func compileIPVersion(c config.Condition) ([]ebpfabi.MatchSet, []LPMSet, error) {
+func compileIPVersion(c config.Condition) ([]ebpfabi.MatchSet, []LPMSet, []DomainSet, error) {
 	var mask uint8
 	for _, a := range c.Args {
 		switch a.Value {
@@ -345,14 +404,14 @@ func compileIPVersion(c config.Condition) ([]ebpfabi.MatchSet, []LPMSet, error) 
 		case "6":
 			mask |= ebpfabi.IPVersion6
 		default:
-			return nil, nil, fmt.Errorf("ipversion: unknown value %q (want 4/6)", a.Value)
+			return nil, nil, nil, fmt.Errorf("ipversion: unknown value %q (want 4/6)", a.Value)
 		}
 	}
 	if mask == 0 {
-		return nil, nil, fmt.Errorf("ipversion() needs 4 or 6")
+		return nil, nil, nil, fmt.Errorf("ipversion() needs 4 or 6")
 	}
 	ms := ebpfabi.MatchSet{Type: ebpfabi.MatchIPVersion, Not: boolByte(c.Negated), Flags: uint32(mask)}
-	return []ebpfabi.MatchSet{ms}, nil, nil
+	return []ebpfabi.MatchSet{ms}, nil, nil, nil
 }
 
 func boolByte(b bool) uint8 {
@@ -390,6 +449,13 @@ func hashArtifact(a *Artifact) string {
 	}
 	for i, r := range a.Rules {
 		fmt.Fprintf(h, "r:%d:%d:%d:%d:%d:%x:%d\n", i, r.Type, r.Not, r.Outbound, r.Mark, r.Value, r.Flags)
+	}
+	for _, d := range a.Domains {
+		fmt.Fprintf(h, "d:%d", d.RuleIndex)
+		for _, p := range d.Patterns {
+			fmt.Fprintf(h, ":%s=%s", p.Kind, p.Value)
+		}
+		fmt.Fprintln(h)
 	}
 	for i, set := range a.LPM {
 		fmt.Fprintf(h, "l:%d", i)

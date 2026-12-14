@@ -1,0 +1,142 @@
+package dns
+
+import (
+	"net/netip"
+	"sync"
+	"time"
+
+	mdns "github.com/miekg/dns"
+)
+
+type cacheKey struct {
+	name  string
+	qtype uint16
+}
+
+type cacheEntry struct {
+	msg        *mdns.Msg
+	stored     time.Time
+	expiry     time.Time
+	bitmap     []uint32
+	ips        []netip.Addr
+	refreshing bool
+}
+
+type Cache struct {
+	mu  sync.Mutex
+	m   map[cacheKey]*cacheEntry
+	max int
+}
+
+func NewCache(max int) *Cache {
+	if max <= 0 {
+		max = 8192
+	}
+	return &Cache{m: map[cacheKey]*cacheEntry{}, max: max}
+}
+
+func copyForClient(msg *mdns.Msg, ttl func(uint32) uint32) *mdns.Msg {
+	out := msg.Copy()
+	for _, sec := range [][]mdns.RR{out.Answer, out.Ns, out.Extra} {
+		for _, rr := range sec {
+			if rr.Header().Rrtype == mdns.TypeOPT {
+				continue
+			}
+			rr.Header().Ttl = ttl(rr.Header().Ttl)
+		}
+	}
+	return out
+}
+
+// Get returns a fresh answer, or a stale answer within the optimistic window.
+func (c *Cache) Get(name string, qtype uint16, now time.Time, optimistic time.Duration, staleReply uint32) (msg *mdns.Msg, stale bool, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, found := c.m[cacheKey{name, qtype}]
+	if !found {
+		return nil, false, false
+	}
+	if now.Before(e.expiry) {
+		remain := uint32(e.expiry.Sub(now).Seconds())
+		return copyForClient(e.msg, func(orig uint32) uint32 {
+			if orig < remain {
+				return orig
+			}
+			return remain
+		}), false, true
+	}
+	if optimistic > 0 && now.Before(e.expiry.Add(optimistic)) {
+		return copyForClient(e.msg, func(orig uint32) uint32 {
+			if orig < staleReply {
+				return orig
+			}
+			return staleReply
+		}), true, true
+	}
+	delete(c.m, cacheKey{name, qtype})
+	return nil, false, false
+}
+
+func (c *Cache) Put(name string, qtype uint16, msg *mdns.Msg, bitmap []uint32, ips []netip.Addr, ttl time.Duration, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.m) >= c.max {
+		var oldest cacheKey
+		var oldestT time.Time
+		first := true
+		for k, e := range c.m {
+			if first || e.stored.Before(oldestT) {
+				oldest, oldestT, first = k, e.stored, false
+			}
+		}
+		delete(c.m, oldest)
+	}
+	c.m[cacheKey{name, qtype}] = &cacheEntry{
+		msg:    msg.Copy(),
+		stored: now,
+		expiry: now.Add(ttl),
+		bitmap: append([]uint32(nil), bitmap...),
+		ips:    append([]netip.Addr(nil), ips...),
+	}
+}
+
+func (c *Cache) MarkRefreshing(name string, qtype uint16, v bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.m[cacheKey{name, qtype}]; ok {
+		e.refreshing = v
+	}
+}
+
+func (c *Cache) Refreshing(name string, qtype uint16) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.m[cacheKey{name, qtype}]
+	return ok && e.refreshing
+}
+
+// Snapshot returns all cached entries for bitmap re-projection after reload.
+func (c *Cache) Snapshot() []struct {
+	Name   string
+	QType  uint16
+	Bitmap []uint32
+	IPs    []netip.Addr
+} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]struct {
+		Name   string
+		QType  uint16
+		Bitmap []uint32
+		IPs    []netip.Addr
+	}, 0, len(c.m))
+	for k, e := range c.m {
+		out = append(out, struct {
+			Name   string
+			QType  uint16
+			Bitmap []uint32
+			IPs    []netip.Addr
+		}{k.name, k.qtype, append([]uint32(nil), e.bitmap...), append([]netip.Addr(nil), e.ips...)})
+	}
+	return out
+}

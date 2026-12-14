@@ -9,9 +9,9 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -61,6 +61,10 @@ func (s *Setup) Up() error {
 	if s.Runner == nil {
 		return fmt.Errorf("netns: no command runner")
 	}
+	// Best effort: remove leftovers from a previous crash. A running instance
+	// is not supported; startup is single-writer.
+	_ = s.Runner("ip", "netns", "del", s.NS)
+	_ = s.Runner("ip", "link", "del", s.HostVeth)
 	for _, cmd := range s.Plan() {
 		if err := s.Runner(cmd[0], cmd[1:]...); err != nil {
 			if isIPv6(cmd) {
@@ -224,7 +228,9 @@ func execCommand(name string, args ...string) *exec.Cmd { return exec.Command(na
 // ExecRunner runs external commands (ip, sysctl).
 func ExecRunner(name string, args ...string) error {
 	cmd := execCommand(name, args...)
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }

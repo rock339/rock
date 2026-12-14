@@ -26,7 +26,7 @@ func TestEmbeddedObjectSpec(t *testing.T) {
 	for _, name := range []string{
 		ebpfabi.MapRules, ebpfabi.MapRulesMeta, ebpfabi.MapActiveSlot,
 		ebpfabi.MapLPM, ebpfabi.MapConnState, ebpfabi.MapStats,
-		ebpfabi.MapRedirect, ebpfabi.MapListenSock,
+		ebpfabi.MapRedirect, ebpfabi.MapListenSock, ebpfabi.MapDomainBits,
 	} {
 		if spec.Maps[name] == nil {
 			t.Errorf("map %q missing from object", name)
@@ -53,6 +53,11 @@ func TestEmbeddedObjectSpec(t *testing.T) {
 	if m := spec.Maps[ebpfabi.MapRedirect]; m != nil {
 		if m.KeySize != 32 || m.ValueSize != 32 {
 			t.Errorf("rock_redirect_track key/value = %d/%d, want 32/32", m.KeySize, m.ValueSize)
+		}
+	}
+	if m := spec.Maps[ebpfabi.MapDomainBits]; m != nil {
+		if m.KeySize != 20 || m.ValueSize != 128 {
+			t.Errorf("rock_domain_bitmap key/value = %d/%d, want 20/128", m.KeySize, m.ValueSize)
 		}
 	}
 	if m := spec.Maps[ebpfabi.MapListenSock]; m != nil && m.ValueSize != 4 {

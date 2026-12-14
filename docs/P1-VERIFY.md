@@ -30,7 +30,7 @@ clang/bpftool: absent at the start of the task
 | Vet | `go vet ./...` | PASS |
 | Reload (api-only) | `kill -HUP <rockd>` | log: `reload: api-only mode, no policy to publish`; SIGTERM exits 0 |
 | Bad config | `rock validate -c examples/bad.conf` | exit 1 with `3:3: expected "key: value"` |
-| Unimplemented rule | `rock validate -c examples/full.conf` | exit 1 with `domain() is not part of P1` |
+| Unimplemented rule | `rock validate -c examples/full.conf` | rejected in P1; domain rules are supported from P3 |
 | API discovery | `rockd --api-only` + `curl /api` | 200, `api=rock` |
 | API auth | `curl /api/v1/health` (no token) | 401 `authentication_required` |
 | API auth | `curl -H 'Authorization: Bearer test-token' ...` | 200 `{"status":"ok"}` |

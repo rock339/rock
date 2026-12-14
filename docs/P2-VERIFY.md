@@ -85,8 +85,7 @@ No pps/latency/RSS numbers. Nothing in P2 was benchmarked.
   is implemented but only exercised through the fake source in tests.
 - `min`/`min_moving_avg` group policies fall back to the first member; health
   checks arrive in P4.
-- No DNS interception yet, so `domain()` rules are still rejected and
-  `dial_mode: domain` has no effect.
+- DNS interception and `domain()` rules arrived in P3; see P3-VERIFY.
 - `block` members are rejected inside groups; use a routing rule instead.
 - Reload swaps the datapath policy and the router artifact; it does not rebuild
   listeners or interfaces (restart-required).

@@ -19,6 +19,7 @@ import (
 	"github.com/rockproxy/rock/internal/compiler"
 	"github.com/rockproxy/rock/internal/config"
 	"github.com/rockproxy/rock/internal/datapath"
+	"github.com/rockproxy/rock/internal/dns"
 	"github.com/rockproxy/rock/internal/doctor"
 	"github.com/rockproxy/rock/internal/outbound"
 	"github.com/rockproxy/rock/internal/policy"
@@ -81,6 +82,13 @@ func loadAndCompile(path string) (*config.Config, *compiler.Artifact, error) {
 		return nil, nil, err
 	}
 	if err := config.ValidateDNS(cfg); err != nil {
+		return nil, nil, err
+	}
+	dnsNames := map[string]bool{}
+	for n := range cfg.DNS.Upstreams {
+		dnsNames[n] = true
+	}
+	if _, err := dns.BuildRouting(cfg, dnsNames); err != nil {
 		return nil, nil, err
 	}
 	for _, o := range cfg.Outbounds {

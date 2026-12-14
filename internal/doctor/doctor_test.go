@@ -120,14 +120,14 @@ func TestConfigCheck(t *testing.T) {
 		t.Fatalf("config check = %+v", rep.Checks)
 	}
 	bad := filepath.Join(dir, "bad.conf")
-	if err := os.WriteFile(bad, []byte("routing { domain(suffix: x.com) -> direct\n fallback: direct }\n"), 0o600); err != nil {
+	if err := os.WriteFile(bad, []byte("routing { nosuch(1) -> direct\n fallback: direct }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	rep = RunWith(goodProbe(), Options{ConfigPath: bad})
 	if status(rep, "config") != Fail {
 		t.Fatalf("bad config check = %+v", rep.Checks)
 	}
-	if !strings.Contains(strings.Join(checksText(rep), "\n"), "not part of P1") {
+	if !strings.Contains(strings.Join(checksText(rep), "\n"), "unknown selector") {
 		t.Fatalf("detail missing: %+v", rep.Checks)
 	}
 }

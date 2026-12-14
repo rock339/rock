@@ -117,10 +117,16 @@ routing {
 	}
 }
 
-func TestDomainRejectedInP1(t *testing.T) {
-	_, err := compileSrc(t, "routing {\n  domain(suffix: example.com) -> direct\n  fallback: direct\n}\n")
-	if err == nil || !strings.Contains(err.Error(), "not part of P1") {
-		t.Fatalf("error = %v", err)
+func TestDomainCompiles(t *testing.T) {
+	a := mustCompile(t, "routing {\n  domain(suffix: Example.com, keyword: ads) -> direct\n  fallback: direct\n}\n")
+	if a.Rules[0].Type != ebpfabi.MatchDomainSet {
+		t.Fatalf("type = %d", a.Rules[0].Type)
+	}
+	if len(a.Domains) != 1 || a.Domains[0].RuleIndex != 0 {
+		t.Fatalf("domains = %+v", a.Domains)
+	}
+	if a.Domains[0].Patterns[0].Value != "example.com" {
+		t.Fatalf("pattern = %+v", a.Domains[0].Patterns)
 	}
 }
 

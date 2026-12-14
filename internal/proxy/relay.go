@@ -32,9 +32,20 @@ type UDPSource interface {
 	Close() error
 }
 
+// DNSHandler is implemented by the DNS module.
+type DNSHandler interface {
+	HandleUDP(payload []byte, client, dst netip.AddrPort) []byte
+	HandleTCP(ctx context.Context, conn net.Conn, client, dst netip.AddrPort)
+}
+
 type Relay struct {
-	TCP      net.Listener
-	UDP      UDPSource
+	TCP  net.Listener
+	TCP6 net.Listener
+	UDP  UDPSource
+	DNS  DNSHandler
+	// Dst overrides how the original destination is obtained. Production
+	// uses the accepted socket's LocalAddr (tproxy preserves it).
+	Dst      func(net.Conn) netip.AddrPort
 	Resolver Resolver
 	IdleUDP  time.Duration
 	Log      func(format string, args ...any)
@@ -80,7 +91,11 @@ func (r *Relay) Serve(ctx context.Context) error {
 	errCh := make(chan error, 2)
 	if r.TCP != nil {
 		r.wg.Add(1)
-		go func() { defer r.wg.Done(); errCh <- r.serveTCP(ctx) }()
+		go func() { defer r.wg.Done(); errCh <- r.serveTCP(ctx, r.TCP) }()
+	}
+	if r.TCP6 != nil {
+		r.wg.Add(1)
+		go func() { defer r.wg.Done(); errCh <- r.serveTCP(ctx, r.TCP6) }()
 	}
 	if r.UDP != nil {
 		r.wg.Add(1)
@@ -106,6 +121,9 @@ func (r *Relay) Close() {
 	if r.TCP != nil {
 		r.TCP.Close()
 	}
+	if r.TCP6 != nil {
+		r.TCP6.Close()
+	}
 	if r.UDP != nil {
 		r.UDP.Close()
 	}
@@ -117,9 +135,9 @@ func (r *Relay) Close() {
 	r.mu.Unlock()
 }
 
-func (r *Relay) serveTCP(ctx context.Context) error {
+func (r *Relay) serveTCP(ctx context.Context, ln net.Listener) error {
 	for {
-		c, err := r.TCP.Accept()
+		c, err := ln.Accept()
 		if err != nil {
 			if r.closed.Load() || errors.Is(err, net.ErrClosed) {
 				return nil
@@ -134,6 +152,13 @@ func (r *Relay) handleTCP(ctx context.Context, client net.Conn) {
 	defer client.Close()
 	src := addrPort(client.RemoteAddr())
 	dst := addrPort(client.LocalAddr())
+	if r.Dst != nil {
+		dst = r.Dst(client)
+	}
+	if dst.Port() == 53 && r.DNS != nil {
+		r.DNS.HandleTCP(ctx, client, src, dst)
+		return
+	}
 	d, target, err := r.Resolver.Resolve(src, dst, 6)
 	if err != nil {
 		r.logf("tcp %s -> %s: %v", src, dst, err)
@@ -168,6 +193,12 @@ func (r *Relay) serveUDP(ctx context.Context) error {
 				return nil
 			}
 			return err
+		}
+		if dst.Port() == 53 && r.DNS != nil {
+			if resp := r.DNS.HandleUDP(payload, src, dst); resp != nil {
+				_ = r.UDP.WriteBack(resp, src, dst)
+			}
+			continue
 		}
 		key := udpKey{src: src, dst: dst}
 		f := r.flow(key, src, dst)
