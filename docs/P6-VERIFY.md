@@ -19,6 +19,8 @@ release documentation.
 | OpenWrt static | `./scripts/check-openwrt.sh` | 13/13 PASS |
 | Cross builds | `GOARCH=amd64/arm64`, `-tags noui` | 14 MB / 13 MB |
 | Go tests | `go test ./...` | 17 packages, 133 tests PASS |
+| Go 1.23 build | `GOTOOLCHAIN=go1.23.12 go build ./...` | PASS (OpenWrt 24.10 feed compatibility) |
+| Go 1.23 tests | `GOTOOLCHAIN=go1.23.12 go test ./...` | 17 packages PASS |
 
 Debian build output:
 
@@ -108,6 +110,9 @@ PASS  default config validates
 - procd init: `START=19`, `STOP=89`, `respawn 3600 5 5`, config file trigger
   and `HUP` reload.
 - Dependencies: `tc-bpf`, `kmod-sched-core`, `kmod-veth`, `ca-bundle`.
+- The module targets Go 1.23 and the full build/test suite was re-run with
+  `GOTOOLCHAIN=go1.23.12`, matching the 24.10 `lang/golang` feed
+  (`GO_VERSION_MAJOR_MINOR:=1.23`).
 - Supported architectures: aarch64/arm64 and x86_64. mips/mipsel fail because
   `modernc.org/sqlite` has no mips libc backend; this is documented in the
   Makefile, README and release notes.

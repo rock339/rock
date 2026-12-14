@@ -30,8 +30,9 @@ boundary is. It is meant for reviewers and future maintainers, not as marketing.
 
 The following were actually executed and are reproducible from the repository:
 
-- `go build ./...`, `go vet ./...`, `go test ./...` (17 packages, 133 tests)
-  and `go test -tags noui ./...`.
+- `go build ./...`, `go vet ./...`, `go test ./...` (17 packages, 133 tests),
+  the same suite with `GOTOOLCHAIN=go1.23.12` (OpenWrt 24.10's Go version) and
+  `go test -tags noui ./...`.
 - `cd web && npm test` (12 Node tests) and a real headless-Chrome E2E flow
   against a locally running `rock --api-only`.
 - `dns.listen` UDP/TCP smoke with a local fake upstream, including a `reject`

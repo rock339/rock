@@ -2,7 +2,7 @@ Source: rock
 Section: net
 Priority: optional
 Maintainer: rock maintainers <rock-maintainers@example.invalid>
-Build-Depends: debhelper-compat (= 13), golang-go (>= 2:1.24~), make
+Build-Depends: debhelper-compat (= 13), golang-go (>= 2:1.23~), make
 Standards-Version: 4.7.0
 Homepage: https://github.com/rockproxy/rock
 Rules-Requires-Root: no

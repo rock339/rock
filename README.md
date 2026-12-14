@@ -182,8 +182,9 @@ missing references before the service is touched.
 
 ## Build and test
 
-Requirements: Go >= 1.24, Node >= 20 for frontend tests, and (optional) clang +
-libbpf headers only when rebuilding `rock.c`.
+Requirements: Go >= 1.23 (OpenWrt 24.10's feed ships 1.23.x), Node >= 20 for
+frontend tests, and (optional) clang + libbpf headers only when rebuilding
+`rock.c`.
 
 ```sh
 make build       # bin/rock, bin/rockd, version injected from VERSION
