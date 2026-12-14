@@ -112,6 +112,11 @@ struct rock_lpm_key {
 	__u8 data[16];
 } __attribute__((packed));
 
+/* Force BTF emission of the full key type: it is otherwise only referenced
+ * through a pointer inside the inner map template and some compilers prune
+ * the definition, which makes cilium/ebpf reject the inner map. */
+struct rock_lpm_key rock_lpm_key_proto __attribute__((used));
+
 struct rock_lpm_def {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
 	__uint(map_flags, BPF_F_NO_PREALLOC);

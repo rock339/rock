@@ -24,7 +24,9 @@ clang/bpftool: absent at the start of the task
 | Trace direct | `./bin/rock trace ... --dip 10.1.2.3 --dport 443` | `direct via match set 0` |
 | Trace block | `./bin/rock trace ... --dip 1.1.1.1 --dport 23` | `block via match set 3` |
 | Doctor (this host) | `./bin/rock doctor` | exit 1: BTF, cap_bpf, cap_net_admin, ebpf_object FAIL; cap_sys_admin WARN |
-| Run without object | `./bin/rock run -c examples/p1.conf` | exit 1: `ErrObjectMissing` with `make ebpf` hint |
+| Object build | `zig cc -target bpfel-linux ...` | 69008-byte `rock_bpfel.o`, sha256 `ce7594...` |
+| Object spec | `go test ./internal/datapath -run TestEmbeddedObjectSpec` | PASS: maps, inner LPM trie and both tc programs parse |
+| Run with object | `./bin/rock run -c examples/p1.conf` | exit 1: `map create: operation not permitted`, before the verifier |
 | Vet | `go vet ./...` | PASS |
 | Reload (api-only) | `kill -HUP <rockd>` | log: `reload: api-only mode, no policy to publish`; SIGTERM exits 0 |
 | Bad config | `rock validate -c examples/bad.conf` | exit 1 with `3:3: expected "key: value"` |
@@ -37,18 +39,16 @@ clang/bpftool: absent at the start of the task
 
 ### 1. eBPF object compilation
 
-```
-make ebpf
-```
+`make ebpf` (clang + libbpf-dev) is the supported path. The container had no
+compiler, and `apt-get install clang libbpf-dev` through the sandbox proxy ran at
+about **2.5 kB/s** (13.2 MB `libclang-cpp19` took over 15 minutes), so it was
+stopped. To avoid leaving P1 without an object, `rock_bpfel.o` was produced with
+`zig cc` 0.16 (LLVM) and the libbpf v1.5.0 headers; exact paths and versions are
+in `internal/datapath/bpf/BUILDING.md`. The object is committed (sha256
+`ce759478...`), and `TestEmbeddedObjectSpec` parses it with cilium/ebpf.
 
-Requires clang with the BPF target and `libbpf-dev`. The container had no
-compiler. `apt-get install clang libbpf-dev` was attempted through the sandbox
-HTTP proxy against `deb.debian.org`; measured throughput was about **2.5 kB/s**
-(`libclang-cpp19`, 13.2 MB, took over 15 minutes; `libasan8`, 2.7 MB, was still
-incomplete after another 10 minutes). The install was stopped after roughly 40
-minutes because LLVM's remaining libraries would have taken hours. This is a
-**blocker**, not a passing check. No `rock_bpfel.o` is committed; the Go tree
-builds and all P0 logic runs without it.
+This does **not** prove the verifier accepts the program. It proves the ELF,
+BTF map definitions, LPM-in-map template and program sections are well formed.
 
 `go test -race` could not run either: the container has `CGO_ENABLED=0` and no
 C compiler, and `-race` requires cgo.
@@ -60,7 +60,7 @@ clang -O2 -g -Wall -Werror -target bpf -D__TARGET_ARCH_x86 -c rock.c -o rock_bpf
 built internal/datapath/bpf/rock_bpfel.o
 ```
 
-### 2. Verifier / program load
+### 2. Verifier / program load (blocked before the verifier)
 
 ```
 sudo ./bin/rock doctor            # must be all PASS
@@ -68,8 +68,17 @@ sudo ./bin/rock run -c examples/p1.conf
 ```
 
 Requires `CAP_BPF` + `CAP_NET_ADMIN`, a kernel >= 5.17 (TCX >= 6.6), and the
-object. In this container `CapEff=0x0` for the relevant bits, so the program
-cannot be loaded. `rock doctor` proves the rejection path.
+object. In this container `CapEff=0x0` for the relevant bits. With the embedded
+object present, `rock run` now fails at the first `BPF_MAP_CREATE`:
+
+```
+datapath: load eBPF collection: map rock_lpm: inner map: map create:
+operation not permitted (MEMLOCK may be too low, consider rlimit.RemoveMemlock)
+```
+
+The failure happens before `BPF_PROG_LOAD`, so the **verifier is still
+unverified**. `rock doctor` reports `ebpf_object PASS` and `cap_bpf`,
+`cap_net_admin`, `btf` FAIL.
 
 Expected on success:
 

@@ -10,8 +10,10 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/rlimit"
 	"github.com/rockproxy/rock/internal/compiler"
 	"github.com/rockproxy/rock/pkg/ebpfabi"
+	"golang.org/x/sys/unix"
 )
 
 // EBPF is the real kernel backend.
@@ -26,6 +28,10 @@ type EBPF struct {
 	lpm       *ebpf.Map
 	conn      *ebpf.Map
 	stats     *ebpf.Map
+	// innerMax/innerFlags mirror the LPM template in the object. Map-in-map
+	// requires every inner map to match the template exactly.
+	innerMax   uint32
+	innerFlags uint32
 }
 
 func NewEBPF() *EBPF { return &EBPF{} }
@@ -59,6 +65,8 @@ func (b *EBPF) Load(ctx context.Context, opts Options) error {
 			m.MaxEntries = opts.ConnStateSize
 		}
 	}
+	// Best effort: older kernels charge map memory to RLIMIT_MEMLOCK.
+	_ = rlimit.RemoveMemlock()
 	coll, err := ebpf.NewCollection(spec)
 	if err != nil {
 		return fmt.Errorf("load eBPF collection: %w", err)
@@ -71,6 +79,13 @@ func (b *EBPF) Load(ctx context.Context, opts Options) error {
 	b.lpm = coll.Maps[ebpfabi.MapLPM]
 	b.conn = coll.Maps[ebpfabi.MapConnState]
 	b.stats = coll.Maps[ebpfabi.MapStats]
+	b.innerMax = ebpfabi.MaxLPMEntries
+	b.innerFlags = unix.BPF_F_NO_PREALLOC
+	if spec.Maps[ebpfabi.MapLPM] != nil && spec.Maps[ebpfabi.MapLPM].InnerMap != nil {
+		tpl := spec.Maps[ebpfabi.MapLPM].InnerMap
+		b.innerMax = tpl.MaxEntries
+		b.innerFlags = tpl.Flags
+	}
 	for _, name := range []string{ebpfabi.MapRules, ebpfabi.MapRulesMeta, ebpfabi.MapActiveSlot, ebpfabi.MapLPM} {
 		if coll.Maps[name] == nil {
 			coll.Close()
@@ -103,7 +118,7 @@ func (b *EBPF) ProgramPolicy(ctx context.Context, slot uint32, a *compiler.Artif
 		return fmt.Errorf("write rule count for slot %d: %w", slot, err)
 	}
 	for i, set := range a.LPM {
-		inner, err := newLPMMap(set)
+		inner, err := newLPMMap(set, b.innerMax, b.innerFlags)
 		if err != nil {
 			return fmt.Errorf("build LPM %d: %w", i, err)
 		}
@@ -117,15 +132,22 @@ func (b *EBPF) ProgramPolicy(ctx context.Context, slot uint32, a *compiler.Artif
 	return nil
 }
 
-func newLPMMap(set compiler.LPMSet) (*ebpf.Map, error) {
+func newLPMMap(set compiler.LPMSet, maxEntries, flags uint32) (*ebpf.Map, error) {
 	if len(set.Prefixes) == 0 {
 		return nil, fmt.Errorf("empty prefix set")
 	}
+	if uint32(len(set.Prefixes)) > maxEntries {
+		return nil, fmt.Errorf("set has %d prefixes, template allows %d", len(set.Prefixes), maxEntries)
+	}
+	// MaxEntries and Flags must equal the outer map's inner template, or the
+	// kernel rejects the update. BPF_F_NO_PREALLOC makes the footprint depend
+	// on inserted prefixes, not on MaxEntries.
 	m, err := ebpf.NewMap(&ebpf.MapSpec{
 		Type:       ebpf.LPMTrie,
 		KeySize:    20,
 		ValueSize:  4,
-		MaxEntries: uint32(len(set.Prefixes)),
+		MaxEntries: maxEntries,
+		Flags:      flags,
 	})
 	if err != nil {
 		return nil, err

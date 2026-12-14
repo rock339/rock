@@ -19,16 +19,20 @@ make build            # -> bin/rock, bin/rockd
 make test
 ```
 
-The eBPF object is optional at build time:
+A prebuilt `internal/datapath/bpf/rock_bpfel.o` is committed and embedded with
+`go:embed`, so `make build` works without a compiler. Rebuild it after changing
+`rock.c`:
 
 ```sh
 sudo apt install clang libbpf-dev    # Debian
-make ebpf                            # -> internal/datapath/bpf/rock_bpfel.o
-make build                           # object is embedded by go:embed
+make ebpf
+make test                            # includes TestEmbeddedObjectSpec
 ```
 
-Without the object the binary still builds; `rock run` exits with
-`ErrObjectMissing` and `rock doctor` reports `ebpf_object FAIL`.
+`internal/datapath/bpf/BUILDING.md` records how the committed object was built
+(zig cc, libbpf 1.5 headers) and its sha256. Without an object the binary still
+builds; `rock run` exits with `ErrObjectMissing` and `rock doctor` reports
+`ebpf_object FAIL`.
 
 ## Use
 
@@ -89,11 +93,13 @@ internal/api                 HTTP control plane
 
 ## Verification status
 
-Unit tests and the CLI/API paths run in this repository's development
-environment. Verifier loading, TC attachment and real forwarding require
-`CAP_BPF`/`CAP_NET_ADMIN` and an object; see [docs/P1-VERIFY.md](docs/P1-VERIFY.md)
-for the exact commands, expected results, and the reasons they were not
-executed here.
+Unit tests, the CLI/API paths and `TestEmbeddedObjectSpec` (ELF/BTF parsing of
+the real object) run in the development environment. Verifier load, TC
+attachment and real forwarding require `CAP_BPF`/`CAP_NET_ADMIN`; `rock run`
+currently stops at the first map create with `EPERM`, before `BPF_PROG_LOAD`.
+See [docs/P1-VERIFY.md](docs/P1-VERIFY.md) for the exact commands and expected
+results. The object itself does not use CO-RE, so it does not need kernel BTF;
+`rock doctor` still fails on missing BTF by decision D3.
 
 ## License
 

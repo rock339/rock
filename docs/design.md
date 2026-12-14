@@ -1,6 +1,8 @@
 # rock 方案（v0.1 设计稿）
 
-> 状态：方案评审稿，不含业务代码，未提交、未推送。
+> 状态：方案评审稿；实现决策已于 2026-12-15 确认：GPL-3.0、fakeip 不进 v1、
+> OpenWrt 最低 24.10 且 doctor 硬检查 BTF、出站先做 direct/socks5/ss2022、
+> API 采用 api-standardize 子集、UI 在 Debian 随包而 OpenWrt 单独包。
 > 日期：2026-12-15
 > 范围：类 dae 的透明流量分流 + DNS 分流软件 `rock`，目标平台 Debian 与 OpenWrt。
 > 阅读方式：第 1 章交代取证方式，第 2 章是 dae 的事实拆解，第 3 章起才是 rock 的设计。只想看结论可直接读下面的「结论摘要」与 2.8、6.1。

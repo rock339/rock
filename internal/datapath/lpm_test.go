@@ -5,6 +5,8 @@ package datapath
 import (
 	"net/netip"
 	"testing"
+
+	"github.com/rockproxy/rock/internal/compiler"
 )
 
 func TestLPMKeyIPv4(t *testing.T) {
@@ -34,5 +36,23 @@ func TestLPMKeyHostIPv4(t *testing.T) {
 	}
 	if k.Data[12] != 1 || k.Data[13] != 2 || k.Data[14] != 3 || k.Data[15] != 4 {
 		t.Errorf("data = %v", k.Data[12:])
+	}
+}
+
+func TestLPMMapRejectsOversizedSet(t *testing.T) {
+	set := compiler.LPMSet{Prefixes: []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+	}}
+	_, err := newLPMMap(set, 1, 0)
+	if err == nil {
+		t.Fatal("expected the template budget check to reject the set")
+	}
+}
+
+func TestLPMMapRejectsEmptySet(t *testing.T) {
+	_, err := newLPMMap(compiler.LPMSet{}, 100, 0)
+	if err == nil {
+		t.Fatal("expected an error for an empty set")
 	}
 }

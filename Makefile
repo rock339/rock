@@ -7,7 +7,7 @@ BPF_INC := -I/usr/include -I/usr/include/$(ARCH)-linux-gnu
 OBJ := internal/datapath/bpf/rock_bpfel.o
 SRC := internal/datapath/bpf/rock.c
 
-.PHONY: all build ebpf test vet fmt clean doctor
+.PHONY: all build ebpf test spec vet fmt clean doctor
 
 all: build
 
@@ -30,6 +30,9 @@ $(OBJ): $(SRC)
 
 test:
 	$(GO) test ./...
+
+spec:
+	$(GO) test ./internal/datapath -run TestEmbeddedObjectSpec -v
 
 vet:
 	$(GO) vet ./...
