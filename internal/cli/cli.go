@@ -1,0 +1,439 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/rockproxy/rock/internal/api"
+	"github.com/rockproxy/rock/internal/compiler"
+	"github.com/rockproxy/rock/internal/config"
+	"github.com/rockproxy/rock/internal/ctrl"
+	"github.com/rockproxy/rock/internal/datapath"
+	"github.com/rockproxy/rock/internal/doctor"
+	"github.com/rockproxy/rock/internal/policy"
+	"github.com/rockproxy/rock/pkg/ebpfabi"
+)
+
+// Version is overridden with -ldflags at release time.
+var Version = "0.1.0-p0"
+
+const usage = `rock - transparent traffic splitter
+
+Usage:
+  rock validate -c <file>          parse, compile and check a config
+  rock compile  -c <file> [--json] print the compiled rule artifact
+  rock trace    -c <file> --sip <ip> --dip <ip> [--sport N] [--dport N] [--proto tcp|udp]
+  rock doctor   [-c <file>] [--json] check kernel, BTF, capabilities and object
+  rock run      -c <file> [--api-only] [--listen addr]
+  rock version
+
+Exit codes: 0 ok, 1 failure, 2 usage error.
+`
+
+// Main dispatches a subcommand and returns the process exit code.
+func Main(args []string) int {
+	if len(args) < 2 {
+		fmt.Print(usage)
+		return 2
+	}
+	switch args[1] {
+	case "validate":
+		return cmdValidate(args[2:])
+	case "compile":
+		return cmdCompile(args[2:])
+	case "trace":
+		return cmdTrace(args[2:])
+	case "doctor":
+		return cmdDoctor(args[2:])
+	case "run":
+		return cmdRun(args[2:], "")
+	case "version", "--version", "-v":
+		fmt.Printf("rock %s\n", Version)
+		return 0
+	case "help", "--help", "-h":
+		fmt.Print(usage)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", args[1], usage)
+		return 2
+	}
+}
+
+// RunDaemon is the entry point for cmd/rockd.
+func RunDaemon(args []string, defaultConfig string) int {
+	return cmdRun(args[1:], defaultConfig)
+}
+
+func loadAndCompile(path string) (*config.Config, *compiler.Artifact, error) {
+	cfg, _, err := config.Load(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := config.ValidateDNS(cfg); err != nil {
+		return nil, nil, err
+	}
+	art, err := compiler.Compile(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, art, nil
+}
+
+func cmdValidate(args []string) int {
+	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
+	path := fs.String("c", "", "config file")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *path == "" {
+		fmt.Fprintln(os.Stderr, "validate: -c <file> is required")
+		return 2
+	}
+	cfg, art, err := loadAndCompile(*path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid:", err)
+		return 1
+	}
+	fmt.Printf("ok: %d rules, %d match sets, %d LPM prefixes, %d LPM tries\n",
+		len(cfg.Routing.Rules), art.RuleCount(), art.PrefixCount(), len(art.LPM))
+	fmt.Printf("outbounds: %s\n", outboundSummary(art))
+	fmt.Printf("dns upstreams: %s\n", config.DNSSummary(cfg))
+	fmt.Printf("revision: %s\n", art.Hash[:16])
+	for _, w := range art.Warnings {
+		fmt.Println("warning:", w)
+	}
+	return 0
+}
+
+func cmdCompile(args []string) int {
+	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
+	path := fs.String("c", "", "config file")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *path == "" {
+		fmt.Fprintln(os.Stderr, "compile: -c <file> is required")
+		return 2
+	}
+	_, art, err := loadAndCompile(*path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid:", err)
+		return 1
+	}
+	if *asJSON {
+		type lpmView struct {
+			Index    int      `json:"index"`
+			Prefixes []string `json:"prefixes"`
+		}
+		type view struct {
+			Version   int              `json:"version"`
+			Hash      string           `json:"hash"`
+			Outbounds map[string]uint8 `json:"outbounds"`
+			Rules     []string         `json:"rules"`
+			LPM       []lpmView        `json:"lpm"`
+		}
+		v := view{Version: art.Version, Hash: art.Hash, Outbounds: art.Outbounds}
+		for _, r := range art.Rules {
+			v.Rules = append(v.Rules, describeSet(art, r))
+		}
+		for i, s := range art.LPM {
+			vw := lpmView{Index: i}
+			for _, p := range s.Prefixes {
+				vw.Prefixes = append(vw.Prefixes, p.String())
+			}
+			v.LPM = append(v.LPM, vw)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(v)
+		return 0
+	}
+	fmt.Printf("version %d  hash %s\n", art.Version, art.Hash)
+	fmt.Printf("outbounds: %s\n", outboundSummary(art))
+	for i, r := range art.Rules {
+		fmt.Printf("%3d  %s\n", i, describeSet(art, r))
+	}
+	for i, s := range art.LPM {
+		fmt.Printf("lpm %d: %d prefixes\n", i, len(s.Prefixes))
+	}
+	return 0
+}
+
+func describeSet(a *compiler.Artifact, r ebpfabi.MatchSet) string {
+	typ := map[uint8]string{
+		ebpfabi.MatchIPSet:       "dip",
+		ebpfabi.MatchSourceIPSet: "sip",
+		ebpfabi.MatchPort:        "dport",
+		ebpfabi.MatchSourcePort:  "sport",
+		ebpfabi.MatchL4Proto:     "l4proto",
+		ebpfabi.MatchIPVersion:   "ipversion",
+		ebpfabi.MatchFallback:    "fallback",
+	}[r.Type]
+	out := outboundName(a, r.Outbound)
+	if r.Not != 0 {
+		typ = "!" + typ
+	}
+	switch r.Type {
+	case ebpfabi.MatchIPSet, ebpfabi.MatchSourceIPSet:
+		idx := int(uint32(r.Value[0]) | uint32(r.Value[1])<<8 | uint32(r.Value[2])<<16 | uint32(r.Value[3])<<24)
+		if idx < len(a.LPM) {
+			var parts []string
+			for _, p := range a.LPM[idx].Prefixes {
+				parts = append(parts, p.String())
+			}
+			return fmt.Sprintf("%s{%s} -> %s", typ, strings.Join(parts, ","), out)
+		}
+		return fmt.Sprintf("%s{?} -> %s", typ, out)
+	case ebpfabi.MatchPort, ebpfabi.MatchSourcePort:
+		lo := uint16(r.Value[0]) | uint16(r.Value[1])<<8
+		hi := uint16(r.Value[2]) | uint16(r.Value[3])<<8
+		return fmt.Sprintf("%s{%d-%d} -> %s", typ, lo, hi, out)
+	case ebpfabi.MatchL4Proto, ebpfabi.MatchIPVersion:
+		return fmt.Sprintf("%s{mask 0x%x} -> %s", typ, r.Flags, out)
+	default:
+		return fmt.Sprintf("%s -> %s", typ, out)
+	}
+}
+
+func outboundName(a *compiler.Artifact, id uint8) string {
+	if id == ebpfabi.OutboundLogicalOr {
+		return "||"
+	}
+	if id == ebpfabi.OutboundLogicalAnd {
+		return "&&"
+	}
+	names := make([]string, 0, len(a.Outbounds))
+	for n := range a.Outbounds {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if a.Outbounds[n] == id {
+			return n
+		}
+	}
+	return fmt.Sprintf("#%d", id)
+}
+
+func outboundSummary(a *compiler.Artifact) string {
+	names := make([]string, 0, len(a.Outbounds))
+	for n := range a.Outbounds {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var parts []string
+	for _, n := range names {
+		parts = append(parts, fmt.Sprintf("%s=%d", n, a.Outbounds[n]))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func cmdTrace(args []string) int {
+	fs := flag.NewFlagSet("trace", flag.ContinueOnError)
+	path := fs.String("c", "", "config file")
+	sip := fs.String("sip", "", "source IP")
+	dip := fs.String("dip", "", "destination IP")
+	sport := fs.Uint("sport", 0, "source port")
+	dport := fs.Uint("dport", 0, "destination port")
+	proto := fs.String("proto", "tcp", "tcp or udp")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	_, art, err := loadAndCompile(*path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid:", err)
+		return 1
+	}
+	src, err1 := parseAddr(*sip)
+	dst, err2 := parseAddr(*dip)
+	if err1 != nil || err2 != nil {
+		fmt.Fprintln(os.Stderr, "trace: --sip and --dip must be valid IP addresses")
+		return 2
+	}
+	p := policy.Packet{Sip: src, Dip: dst, Sport: uint16(*sport), Dport: uint16(*dport), IPVer: uint8(4)}
+	if src.Is6() || dst.Is6() {
+		p.IPVer = 6
+	}
+	switch strings.ToLower(*proto) {
+	case "tcp":
+		p.L4Proto = ebpfabi.L4ProtoTCP
+	case "udp":
+		p.L4Proto = ebpfabi.L4ProtoUDP
+	default:
+		fmt.Fprintln(os.Stderr, "trace: --proto must be tcp or udp")
+		return 2
+	}
+	r := policy.EvaluateNamed(art, p)
+	fmt.Println(r.String())
+	if !r.Matched {
+		return 1
+	}
+	return 0
+}
+
+func cmdDoctor(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	path := fs.String("c", "", "config file (optional)")
+	asJSON := fs.Bool("json", false, "emit JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	rep := doctor.Run(doctor.Options{ConfigPath: *path})
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+	} else {
+		for _, c := range rep.Checks {
+			fmt.Printf("%-4s %-18s %s\n", c.Status, c.Name, c.Detail)
+			if c.Hint != "" && c.Status != doctor.Pass {
+				fmt.Printf("     %-18s hint: %s\n", "", c.Hint)
+			}
+		}
+		fmt.Println()
+		if rep.OK() {
+			fmt.Println("doctor: all checks passed")
+		} else {
+			fmt.Println("doctor: blocking issues found (see FAIL above)")
+		}
+	}
+	if !rep.OK() {
+		return 1
+	}
+	return 0
+}
+
+func cmdRun(args []string, defaultConfig string) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	path := fs.String("c", defaultConfig, "config file")
+	apiOnly := fs.Bool("api-only", false, "run the control plane without loading the datapath")
+	listen := fs.String("listen", "", "override api.listen")
+	object := fs.String("object", "", "path to rock_bpfel.o (default: embedded)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *path == "" {
+		f, _ := filepath.Abs("rock.conf")
+		*path = f
+	}
+	cfg, art, err := loadAndCompile(*path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid config:", err)
+		return 1
+	}
+	dsStatus := "disabled (api-only)"
+	if !*apiOnly {
+		b := datapath.New()
+		if err := b.Load(context.Background(), datapath.Options{
+			ObjectPath:    *object,
+			TPROXYPort:    uint32(cfg.Global.TPROXYPort),
+			SoMark:        cfg.Global.SoMark,
+			ConnStateSize: cfg.Global.ConnStateSize,
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, "datapath:", err)
+			return 1
+		}
+		mgr := ctrl.NewManager(b)
+		if _, err := mgr.Apply(context.Background(), art); err != nil {
+			fmt.Fprintln(os.Stderr, "publish policy:", err)
+			return 1
+		}
+		if err := attachHooks(b, cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "attach:", err)
+			return 1
+		}
+		go sweepLoop(b)
+		dsStatus = "ready"
+		fmt.Printf("datapath: loaded, generation %d, %d match sets\n", mgr.Generation(), art.RuleCount())
+		defer b.Close()
+	}
+
+	addr := cfg.API.Listen
+	if *listen != "" {
+		addr = *listen
+	}
+	srv := api.New(api.Options{
+		Listen:                 addr,
+		Secret:                 cfg.API.Secret,
+		AllowAnonymousLoopback: cfg.API.AllowAnonymousLoopback,
+		Version:                Version,
+		ConfigRevision:         art.Hash[:16],
+		DatapathStatus:         func() string { return dsStatus },
+	})
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	fmt.Printf("rock %s: api on http://%s (datapath %s)\n", Version, addr, dsStatus)
+	if err := srv.Serve(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintln(os.Stderr, "api:", err)
+		return 1
+	}
+	return 0
+}
+
+// attachHooks binds tc to the configured interfaces. P1 attaches LAN ingress
+// and WAN egress only; bridges are used as-is (member expansion is P2).
+func attachHooks(b datapath.Backend, cfg *config.Config) error {
+	ctx := context.Background()
+	attached := 0
+	for _, name := range cfg.Global.LANInterfaces {
+		ifi, err := net.InterfaceByName(name)
+		if err != nil {
+			return fmt.Errorf("lan_interface %q: %w", name, err)
+		}
+		if err := b.Attach(ctx, datapath.Hook{Ifindex: ifi.Index, Ingress: true, Interface: name, Role: "lan"}); err != nil {
+			return err
+		}
+		attached++
+	}
+	for _, name := range cfg.Global.WANInterfaces {
+		ifi, err := net.InterfaceByName(name)
+		if err != nil {
+			return fmt.Errorf("wan_interface %q: %w", name, err)
+		}
+		if err := b.Attach(ctx, datapath.Hook{Ifindex: ifi.Index, Ingress: false, Interface: name, Role: "wan"}); err != nil {
+			return err
+		}
+		attached++
+	}
+	if attached == 0 {
+		fmt.Fprintln(os.Stderr, "warning: no lan_interface/wan_interface configured; policies are loaded but no hook is attached")
+	}
+	return nil
+}
+
+type connSweeper interface {
+	SweepConnState(nowNS, ttlNS uint64) (int, error)
+}
+
+func sweepLoop(b datapath.Backend) {
+	sw, ok := b.(connSweeper)
+	if !ok {
+		return
+	}
+	tick := time.NewTicker(30 * time.Second)
+	defer tick.Stop()
+	for range tick.C {
+		_, _ = sw.SweepConnState(uint64(time.Now().UnixNano()), uint64(5*time.Minute))
+	}
+}
+
+func parseAddr(s string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(strings.TrimSpace(s))
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("invalid IP %q", s)
+	}
+	return a, nil
+}

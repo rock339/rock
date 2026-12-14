@@ -1,0 +1,141 @@
+package policy
+
+import (
+	"encoding/binary"
+	"fmt"
+	"net/netip"
+
+	"github.com/rockproxy/rock/internal/compiler"
+	"github.com/rockproxy/rock/pkg/ebpfabi"
+)
+
+// Packet is the subset of a packet the P1 engine can match on.
+type Packet struct {
+	Sip     netip.Addr
+	Dip     netip.Addr
+	Sport   uint16
+	Dport   uint16
+	L4Proto uint8
+	IPVer   uint8
+}
+
+// Result is one routing decision.
+type Result struct {
+	Matched      bool
+	Outbound     uint8
+	OutboundName string
+	Mark         uint32
+	RuleIndex    int
+	SetIndex     int
+}
+
+// Evaluate mirrors the kernel loop in internal/datapath/bpf/rock.c.
+func Evaluate(a *compiler.Artifact, p Packet) Result {
+	good, bad := false, false
+	for i := range a.Rules {
+		ms := a.Rules[i]
+		if !bad && !good {
+			if hit(a, ms, p) {
+				good = true
+			}
+		}
+		if ms.Outbound != ebpfabi.OutboundLogicalOr {
+			if good == (ms.Not != 0) {
+				bad = true
+			}
+			good = false
+		}
+		if ms.Outbound&ebpfabi.OutboundLogicalMask != ebpfabi.OutboundLogicalMask {
+			if !bad {
+				return Result{
+					Matched:   true,
+					Outbound:  ms.Outbound,
+					Mark:      ms.Mark,
+					RuleIndex: i,
+					SetIndex:  i,
+				}
+			}
+			bad = false
+		}
+	}
+	return Result{}
+}
+
+// EvaluateNamed is Evaluate plus a reverse outbound lookup for humans.
+func EvaluateNamed(a *compiler.Artifact, p Packet) Result {
+	r := Evaluate(a, p)
+	if !r.Matched {
+		return r
+	}
+	for name, id := range a.Outbounds {
+		if id == r.Outbound {
+			r.OutboundName = name
+			break
+		}
+	}
+	if r.OutboundName == "" {
+		switch r.Outbound {
+		case ebpfabi.OutboundDirect:
+			r.OutboundName = "direct"
+		case ebpfabi.OutboundBlock:
+			r.OutboundName = "block"
+		}
+	}
+	return r
+}
+
+func hit(a *compiler.Artifact, ms ebpfabi.MatchSet, p Packet) bool {
+	switch ms.Type {
+	case ebpfabi.MatchIPSet:
+		return lpmHit(a, ms, p.Dip)
+	case ebpfabi.MatchSourceIPSet:
+		return lpmHit(a, ms, p.Sip)
+	case ebpfabi.MatchPort:
+		lo := binary.LittleEndian.Uint16(ms.Value[0:2])
+		hi := binary.LittleEndian.Uint16(ms.Value[2:4])
+		return p.Dport >= lo && p.Dport <= hi
+	case ebpfabi.MatchSourcePort:
+		lo := binary.LittleEndian.Uint16(ms.Value[0:2])
+		hi := binary.LittleEndian.Uint16(ms.Value[2:4])
+		return p.Sport >= lo && p.Sport <= hi
+	case ebpfabi.MatchL4Proto:
+		return uint8(ms.Flags)&p.L4Proto != 0
+	case ebpfabi.MatchIPVersion:
+		return uint8(ms.Flags)&p.IPVer != 0
+	case ebpfabi.MatchFallback:
+		return true
+	default:
+		return false
+	}
+}
+
+func lpmHit(a *compiler.Artifact, ms ebpfabi.MatchSet, addr netip.Addr) bool {
+	idx := binary.LittleEndian.Uint32(ms.Value[0:4])
+	if int(idx) >= len(a.LPM) {
+		return false
+	}
+	if !addr.IsValid() {
+		return false
+	}
+	for _, pfx := range a.LPM[idx].Prefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// String renders a result for CLI output.
+func (r Result) String() string {
+	if !r.Matched {
+		return "no match"
+	}
+	name := r.OutboundName
+	if name == "" {
+		name = fmt.Sprintf("outbound#%d", r.Outbound)
+	}
+	if r.Mark != 0 {
+		return fmt.Sprintf("%s (mark 0x%x) via match set %d", name, r.Mark, r.SetIndex)
+	}
+	return fmt.Sprintf("%s via match set %d", name, r.SetIndex)
+}
