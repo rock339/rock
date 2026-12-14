@@ -158,6 +158,7 @@ func cmdCompile(args []string) int {
 		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
+		enc.SetEscapeHTML(false)
 		_ = enc.Encode(v)
 		return 0
 	}
@@ -295,6 +296,7 @@ func cmdDoctor(args []string) int {
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
+		enc.SetEscapeHTML(false)
 		_ = enc.Encode(rep)
 	} else {
 		for _, c := range rep.Checks {

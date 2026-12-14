@@ -39,8 +39,18 @@ func TestEmbeddedObjectSpec(t *testing.T) {
 			t.Errorf("rock_lpm inner map = %+v, want LPMTrie", m.InnerMap)
 		}
 	}
-	if m := spec.Maps[ebpfabi.MapRules]; m != nil && m.ValueSize != 32 {
-		t.Errorf("rock_rules value size = %d, want 32", m.ValueSize)
+	if m := spec.Maps[ebpfabi.MapRules]; m != nil {
+		if m.ValueSize != 32 || m.KeySize != 4 {
+			t.Errorf("rock_rules key/value = %d/%d, want 4/32", m.KeySize, m.ValueSize)
+		}
+	}
+	if m := spec.Maps[ebpfabi.MapConnState]; m != nil {
+		if m.KeySize != 40 || m.ValueSize != 32 {
+			t.Errorf("rock_conn_state key/value = %d/%d, want 40/32", m.KeySize, m.ValueSize)
+		}
+	}
+	if spec.Variables["PARAM"] == nil {
+		t.Error("PARAM variable missing; userspace cannot inject parameters")
 	}
 	progs := []string{ebpfabi.ProgIngress, ebpfabi.ProgEgress}
 	for _, name := range progs {
