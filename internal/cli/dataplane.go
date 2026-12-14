@@ -16,6 +16,7 @@ import (
 	"github.com/rockproxy/rock/internal/dns"
 	"github.com/rockproxy/rock/internal/domain"
 	"github.com/rockproxy/rock/internal/netns"
+	"github.com/rockproxy/rock/internal/outbound"
 	"github.com/rockproxy/rock/internal/proxy"
 	"github.com/rockproxy/rock/pkg/ebpfabi"
 )
@@ -26,16 +27,17 @@ type tproxyPublisher interface {
 }
 
 type dpHandle struct {
-	Backend   datapath.Backend
-	Manager   *ctrl.Manager
-	Router    *proxy.Router
-	Relay     *proxy.Relay
-	DNS       *dns.Handler
-	Listeners *netns.Listeners
-	Setup     *netns.Setup
-	cancel    context.CancelFunc
-	closeFn   func()
-	Status    string
+	Backend       datapath.Backend
+	Manager       *ctrl.Manager
+	Router        *proxy.Router
+	Relay         *proxy.Relay
+	DNS           *dns.Handler
+	Listeners     *netns.Listeners
+	Setup         *netns.Setup
+	cancel        context.CancelFunc
+	closeFn       func()
+	checkerCancel context.CancelFunc
+	Status        string
 }
 
 func (h *dpHandle) Close() {
@@ -62,6 +64,9 @@ func startDataplane(ctx context.Context, cfg *config.Config, art *compiler.Artif
 		}
 		if h.Backend != nil {
 			h.Backend.Close()
+		}
+		if h.checkerCancel != nil {
+			h.checkerCancel()
 		}
 		if h.cancel != nil {
 			h.cancel()
@@ -157,6 +162,16 @@ func startDataplane(ctx context.Context, cfg *config.Config, art *compiler.Artif
 		return fail(err)
 	}
 	h.Router = router
+	checkerCtx, checkerCancel := context.WithCancel(ctx)
+	h.checkerCancel = checkerCancel
+	checker := &outbound.Checker{
+		Interval: cfg.Global.CheckInterval,
+		TCPURLs:  cfg.Global.TCPCheckURL,
+		UDPDNS:   cfg.Global.UDPCheckDNS,
+		Method:   cfg.Global.TCPCheckHTTPMethod,
+		Log:      logf,
+	}
+	go checker.Run(checkerCtx, router.AllDialers(), router.Report)
 	src, err := proxy.NewTProxyUDPSource(listeners.UDP)
 	if err != nil {
 		return fail(fmt.Errorf("udp tproxy source: %w", err))

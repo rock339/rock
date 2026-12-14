@@ -31,6 +31,11 @@ type Global struct {
 	SoMark                    uint32
 	DisableTHP                bool
 	ConnStateSize             uint32
+	TCPCheckURL               []string
+	TCPCheckHTTPMethod        string
+	UDPCheckDNS               []string
+	CheckInterval             time.Duration
+	CheckTolerance            time.Duration
 }
 
 type DNS struct {
@@ -149,7 +154,7 @@ func Decode(files []*File) (*Config, error) {
 }
 
 func decodeGlobal(b *Block, cfg *Config) error {
-	if err := b.allow("tproxy_port", "lan_interface", "wan_interface", "log_level", "dial_mode", "sniffing_timeout", "auto_config_kernel_parameter", "so_mark", "disable_thp", "conn_state_size"); err != nil {
+	if err := b.allow("tproxy_port", "lan_interface", "wan_interface", "log_level", "dial_mode", "sniffing_timeout", "auto_config_kernel_parameter", "so_mark", "disable_thp", "conn_state_size", "tcp_check_url", "tcp_check_http_method", "udp_check_dns", "check_interval", "check_tolerance"); err != nil {
 		return err
 	}
 	var err error
@@ -181,6 +186,21 @@ func decodeGlobal(b *Block, cfg *Config) error {
 		return err
 	}
 	if cfg.Global.ConnStateSize, err = b.uint32("conn_state_size", cfg.Global.ConnStateSize); err != nil {
+		return err
+	}
+	if v, ok := b.entry("tcp_check_url"); ok {
+		cfg.Global.TCPCheckURL = splitValues(v)
+	}
+	if cfg.Global.TCPCheckHTTPMethod, err = b.str("tcp_check_http_method", cfg.Global.TCPCheckHTTPMethod); err != nil {
+		return err
+	}
+	if v, ok := b.entry("udp_check_dns"); ok {
+		cfg.Global.UDPCheckDNS = splitValues(v)
+	}
+	if cfg.Global.CheckInterval, err = b.duration("check_interval", cfg.Global.CheckInterval); err != nil {
+		return err
+	}
+	if cfg.Global.CheckTolerance, err = b.duration("check_tolerance", cfg.Global.CheckTolerance); err != nil {
 		return err
 	}
 	return nil
@@ -478,6 +498,18 @@ func (b *Block) duration(key string, def time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("%d:%d: invalid duration %q", v.Pos.Line, v.Pos.Col, v.Text)
 	}
 	return d, nil
+}
+
+func splitValues(e Entry) []string {
+	var out []string
+	for _, v := range e.Values {
+		for _, part := range strings.Split(v.Text, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
+	}
+	return out
 }
 
 func (b *Block) ifaceList(key string) ([]string, error) {

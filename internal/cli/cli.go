@@ -15,10 +15,12 @@ import (
 	"syscall"
 	"time"
 
+	mdns "github.com/miekg/dns"
 	"github.com/rockproxy/rock/internal/api"
 	"github.com/rockproxy/rock/internal/compiler"
 	"github.com/rockproxy/rock/internal/config"
 	"github.com/rockproxy/rock/internal/datapath"
+
 	"github.com/rockproxy/rock/internal/dns"
 	"github.com/rockproxy/rock/internal/doctor"
 	"github.com/rockproxy/rock/internal/outbound"
@@ -35,6 +37,7 @@ Usage:
   rock validate -c <file>          parse, compile and check a config
   rock compile  -c <file> [--json] print the compiled rule artifact
   rock trace    -c <file> --sip <ip> --dip <ip> [--sport N] [--dport N] [--proto tcp|udp]
+  rock dns query -c <file> --name <domain> [--type A] [--upstream name]
   rock doctor   [-c <file>] [--json] check kernel, BTF, capabilities and object
   rock run      -c <file> [--api-only] [--listen addr]
   rock version
@@ -55,6 +58,8 @@ func Main(args []string) int {
 		return cmdCompile(args[2:])
 	case "trace":
 		return cmdTrace(args[2:])
+	case "dns":
+		return cmdDNS(args[2:])
 	case "doctor":
 		return cmdDoctor(args[2:])
 	case "run":
@@ -295,6 +300,80 @@ func cmdTrace(args []string) int {
 	r := policy.EvaluateNamed(art, p)
 	fmt.Println(r.String())
 	if !r.Matched {
+		return 1
+	}
+	return 0
+}
+
+func cmdDNS(args []string) int {
+	if len(args) == 0 || args[0] != "query" {
+		fmt.Fprintln(os.Stderr, "usage: rock dns query -c <file> --name <domain> [--type A] [--upstream name]")
+		return 2
+	}
+	fs := flag.NewFlagSet("dns query", flag.ContinueOnError)
+	path := fs.String("c", "", "config file")
+	name := fs.String("name", "", "domain name")
+	qtypeStr := fs.String("type", "A", "A, AAAA, CNAME, HTTPS, TXT")
+	upName := fs.String("upstream", "", "force an upstream name from dns.upstream")
+	timeout := fs.Duration("timeout", 8*time.Second, "query timeout")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if *path == "" || *name == "" {
+		fmt.Fprintln(os.Stderr, "dns query: -c and --name are required")
+		return 2
+	}
+	cfg, _, err := loadAndCompile(*path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid config:", err)
+		return 1
+	}
+	names := map[string]bool{}
+	for n := range cfg.DNS.Upstreams {
+		names[n] = true
+	}
+	qtype := mdns.StringToType[strings.ToUpper(*qtypeStr)]
+	if qtype == 0 {
+		fmt.Fprintln(os.Stderr, "dns query: unknown type", *qtypeStr)
+		return 2
+	}
+	pick := *upName
+	if pick == "" {
+		rt, err := dns.BuildRouting(cfg, names)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		pick = rt.PickRequest(*name, qtype)
+	}
+	if pick == "reject" {
+		fmt.Println("rejected by dns.routing.request")
+		return 0
+	}
+	raw, ok := cfg.DNS.Upstreams[pick]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "upstream %q is not defined (asis is only valid inside the relay)\n", pick)
+		return 1
+	}
+	up, err := dns.NewUpstream(pick, raw)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	q := new(mdns.Msg)
+	q.SetQuestion(mdns.Fqdn(*name), qtype)
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	resp, err := up.Exchange(ctx, q)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "query %s via %s: %v\n", *name, pick, err)
+		return 1
+	}
+	fmt.Printf("upstream=%s rcode=%s answers=%d\n", pick, mdns.RcodeToString[resp.Rcode], len(resp.Answer))
+	for _, rr := range resp.Answer {
+		fmt.Println(" ", rr.String())
+	}
+	if resp.Rcode != mdns.RcodeSuccess {
 		return 1
 	}
 	return 0

@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sort"
 	"sync/atomic"
+	"time"
 
 	"github.com/rockproxy/rock/internal/compiler"
 	"github.com/rockproxy/rock/internal/config"
@@ -68,6 +69,7 @@ func BuildRouter(cfg *config.Config, art *compiler.Artifact, mark uint32) (*Rout
 		if err != nil {
 			return nil, err
 		}
+		grp.SetTolerance(cfg.Global.CheckTolerance)
 		r.groups[g.Name] = grp
 		r.byName[g.Name] = grp
 		if id, ok := art.Outbounds[g.Name]; ok {
@@ -109,6 +111,26 @@ func (r *Router) Resolve(client, dst netip.AddrPort, proto uint8) (outbound.Dial
 
 // SetArtifact swaps the policy for new flows.
 func (r *Router) SetArtifact(a *compiler.Artifact) { r.artifact.Store(a) }
+
+// Report fans a probe result out to every group containing d.
+func (r *Router) Report(d outbound.Dialer, ok bool, latency time.Duration) {
+	for _, g := range r.groups {
+		g.Report(d, ok, latency)
+	}
+}
+
+// AllDialers returns the unique members the checker should probe.
+func (r *Router) AllDialers() []outbound.Dialer {
+	var all []outbound.Dialer
+	for _, d := range r.byName {
+		if g, ok := d.(*outbound.Group); ok {
+			all = append(all, g.Members()...)
+			continue
+		}
+		all = append(all, d)
+	}
+	return outbound.UniqueDialers(all)
+}
 
 // Group returns a group by name for runtime selection.
 func (r *Router) Group(name string) (*outbound.Group, bool) {

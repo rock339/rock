@@ -32,7 +32,22 @@ type clientUpstream struct {
 	http     *http.Client
 }
 
-func NewUpstream(name, raw string) (Upstream, error) {
+type upstreamOptions struct {
+	insecure bool
+}
+
+// UpstreamOption customizes TLS verification (tests/local upstreams).
+type UpstreamOption func(*upstreamOptions)
+
+func WithInsecureTLS() UpstreamOption {
+	return func(o *upstreamOptions) { o.insecure = true }
+}
+
+func NewUpstream(name, raw string, options ...UpstreamOption) (Upstream, error) {
+	o := &upstreamOptions{}
+	for _, fn := range options {
+		fn(o)
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("dns upstream %q: %w", name, err)
@@ -49,7 +64,7 @@ func NewUpstream(name, raw string) (Upstream, error) {
 		if port == "" {
 			port = "53"
 		}
-		up.network, up.addr = "udp", net.JoinHostPort(host, port)
+		up.network, up.addr, up.retryTCP = "udp", net.JoinHostPort(host, port), true
 		up.client = &mdns.Client{Net: "udp", Timeout: 5 * time.Second}
 	case "tcp":
 		if port == "" {
@@ -71,7 +86,7 @@ func NewUpstream(name, raw string) (Upstream, error) {
 		up.client = &mdns.Client{
 			Net:       "tcp-tls",
 			Timeout:   5 * time.Second,
-			TLSConfig: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
+			TLSConfig: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: o.insecure},
 		}
 	case "https":
 		if port == "" {
@@ -82,7 +97,16 @@ func NewUpstream(name, raw string) (Upstream, error) {
 			path = "/dns-query"
 		}
 		up.dohURL = (&url.URL{Scheme: "https", Host: net.JoinHostPort(host, port), Path: path, RawQuery: u.RawQuery}).String()
-		up.http = &http.Client{Timeout: 8 * time.Second}
+		up.http = &http.Client{
+			Timeout: 8 * time.Second,
+			Transport: &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+				TLSClientConfig: &tls.Config{
+					MinVersion:         tls.VersionTLS12,
+					InsecureSkipVerify: o.insecure,
+				},
+			},
+		}
 	default:
 		return nil, fmt.Errorf("dns upstream %q: unsupported scheme %q", name, scheme)
 	}

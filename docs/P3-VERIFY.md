@@ -12,7 +12,7 @@ IP`). fakeip remains out of v1.
 | Unit tests | `go test ./...` | PASS, 13 packages, 77 tests |
 | Object | `zig cc -target bpfel-linux ...` | 100,280 bytes, sha256 `56256bd3...` |
 | Object spec | `go test ./internal/datapath -run TestEmbeddedObjectSpec` | PASS: 9 maps + 4 programs; `rock_domain_bitmap` key/value 20/128 |
-| P3 config | `./bin/rock validate -c examples/p3.conf` | `ok: 1 rules, 2 match sets`; DNS upstreams `alidns(udp), googledns(tls)`; revision `ab22326a...` |
+| P3 config | `./bin/rock validate -c examples/p3.conf` | `ok: 1 rules, 2 match sets`; DNS upstreams `alidns(udp), googledns(tls), doh(https)`; revision `ab22326a...` |
 | Domain lowering | `go test ./internal/compiler` | `domain(suffix/keyword)` -> one `MatchDomainSet`, `DomainSet.RuleIndex=0`, patterns lowercased |
 | Domain matcher | `go test ./internal/domain` | suffix label alignment, keyword, full, regex bitmap tests PASS |
 | DNS handler | `go test ./internal/dns` | query -> A answer; second query served from cache after the upstream was shut down; TTL 30/60; stale within optimistic window; projected bitmap bit 0 for `www.example.com` |
@@ -47,9 +47,9 @@ matched by `domain(suffix: example.com)` and sent to the proxy group.
 
 ### 2. DoT / DoH upstreams
 
-Only the UDP upstream is covered by tests (local in-process server). `tls://`
-and `https://` construct a client and are compile-checked but were not tested
-against real servers; there is no outbound network in the test suite.
+UDP is covered by a local in-process server. DoT/DoH are covered by real TLS
+servers in-process since P4; public-Internet DoT/DoH is blocked by sandbox
+egress (see P4-VERIFY).
 
 ### 3. `dns.listen`
 
@@ -76,6 +76,5 @@ No pps/latency/RSS numbers. Nothing in P3 was benchmarked.
   upstream/routing changes are restart-required.
 - IPv6 UDP interception depends on the dual-stack tproxy socket; the path is
   compile-checked, not exercised.
-- Truncated upstream responses are retried over TCP only for `tcp+udp`; plain
-  `udp` returns the truncated answer.
+- Plain `udp` truncated responses now retry over TCP (P4).
 - No EDNS Client Subnet, no DNS-over-QUIC.

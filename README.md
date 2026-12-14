@@ -12,10 +12,12 @@ This repository currently contains **P0 + P1**:
 - P3: DNS interception, cache/optimistic cache, request/response routing,
   realip domain bitmap (`DNS answer -> bitmap -> lookup by destination IP`),
   IPv6 TCP relay, stale `rockns` cleanup.
+- P4: outbound health checks, `min`/`min_avg10`/`min_moving_avg` policies with
+  tolerance, UDP TC=1 -> TCP retry, DoT/DoH interop tests, `rock dns query`.
 
 Not implemented yet: fakeip, geosite/geoip data beyond `geoip:private`,
 process-name/MAC/DSCP matching, IPv6 extension headers, TCP offload,
-health-checked `min*` policies, `dns.listen`.
+`dns.listen`.
 
 ## Build
 
@@ -49,6 +51,7 @@ builds; `rock run` exits with `ErrObjectMissing` and `rock doctor` reports
 ./bin/rock doctor -c examples/p1.conf
 ./bin/rock validate -c examples/p2.conf
 ./bin/rock validate -c examples/p3.conf
+./bin/rock dns query -c examples/p3.conf --name example.com --upstream doh
 sudo ./bin/rock run -c examples/p3.conf
 ```
 
@@ -115,7 +118,8 @@ attachment and real forwarding require `CAP_BPF`/`CAP_NET_ADMIN`; `rock run`
 currently stops at the first map create with `EPERM`, before `BPF_PROG_LOAD`.
 See [docs/P1-VERIFY.md](docs/P1-VERIFY.md),
 [docs/P2-VERIFY.md](docs/P2-VERIFY.md) and
-[docs/P3-VERIFY.md](docs/P3-VERIFY.md) for the exact commands and expected
+[docs/P3-VERIFY.md](docs/P3-VERIFY.md) and
+[docs/P4-VERIFY.md](docs/P4-VERIFY.md) for the exact commands and expected
 results. The object itself does not use CO-RE, so it does not need kernel BTF;
 `rock doctor` still fails on missing BTF by decision D3.
 

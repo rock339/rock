@@ -83,8 +83,8 @@ No pps/latency/RSS numbers. Nothing in P2 was benchmarked.
 - One TCP relay listener (IPv4); IPv6 TCP proxying is P3.
 - UDP reply sockets bind the original destination with `IP_TRANSPARENT`; this
   is implemented but only exercised through the fake source in tests.
-- `min`/`min_moving_avg` group policies fall back to the first member; health
-  checks arrive in P4.
+- `min*` group policies were temporary first-member fallbacks in P2; P4
+  implements real health-checked selection.
 - DNS interception and `domain()` rules arrived in P3; see P3-VERIFY.
 - `block` members are rejected inside groups; use a routing rule instead.
 - Reload swaps the datapath policy and the router artifact; it does not rebuild
