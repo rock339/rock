@@ -334,10 +334,18 @@ func cmdRun(args []string, defaultConfig string) int {
 		fmt.Fprintln(os.Stderr, "invalid config:", err)
 		return 1
 	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+
 	dsStatus := "disabled (api-only)"
+	var mgr *ctrl.Manager
 	if !*apiOnly {
 		b := datapath.New()
-		if err := b.Load(context.Background(), datapath.Options{
+		if err := b.Load(ctx, datapath.Options{
 			ObjectPath:    *object,
 			TPROXYPort:    uint32(cfg.Global.TPROXYPort),
 			SoMark:        cfg.Global.SoMark,
@@ -346,8 +354,9 @@ func cmdRun(args []string, defaultConfig string) int {
 			fmt.Fprintln(os.Stderr, "datapath:", err)
 			return 1
 		}
-		mgr := ctrl.NewManager(b)
-		if _, err := mgr.Apply(context.Background(), art); err != nil {
+		defer b.Close()
+		mgr = ctrl.NewManager(b)
+		if _, err := mgr.Apply(ctx, art); err != nil {
 			fmt.Fprintln(os.Stderr, "publish policy:", err)
 			return 1
 		}
@@ -358,7 +367,6 @@ func cmdRun(args []string, defaultConfig string) int {
 		go sweepLoop(b)
 		dsStatus = "ready"
 		fmt.Printf("datapath: loaded, generation %d, %d match sets\n", mgr.Generation(), art.RuleCount())
-		defer b.Close()
 	}
 
 	addr := cfg.API.Listen
@@ -373,14 +381,44 @@ func cmdRun(args []string, defaultConfig string) int {
 		ConfigRevision:         art.Hash[:16],
 		DatapathStatus:         func() string { return dsStatus },
 	})
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ctx) }()
 	fmt.Printf("rock %s: api on http://%s (datapath %s)\n", Version, addr, dsStatus)
-	if err := srv.Serve(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		fmt.Fprintln(os.Stderr, "api:", err)
-		return 1
+
+	for {
+		select {
+		case <-ctx.Done():
+			<-serveErr
+			return 0
+		case err := <-serveErr:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				fmt.Fprintln(os.Stderr, "api:", err)
+				return 1
+			}
+			return 0
+		case <-hup:
+			if mgr == nil {
+				fmt.Fprintln(os.Stderr, "reload: api-only mode, no policy to publish")
+				continue
+			}
+			newCfg, newArt, err := loadAndCompile(*path)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "reload rejected (old policy stays active): %v\n", err)
+				continue
+			}
+			if newCfg.API.Listen != cfg.API.Listen || newCfg.API.Secret != cfg.API.Secret {
+				fmt.Fprintln(os.Stderr, "reload: api.listen/api.secret changes require a restart; listener unchanged")
+			}
+			slot, err := mgr.Apply(ctx, newArt)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "reload failed (old policy stays active): %v\n", err)
+				continue
+			}
+			cfg, art = newCfg, newArt
+			fmt.Printf("reload: generation %d published on slot %d (%d match sets, revision %s)\n",
+				mgr.Generation(), slot, art.RuleCount(), art.Hash[:16])
+		}
 	}
-	return 0
 }
 
 // attachHooks binds tc to the configured interfaces. P1 attaches LAN ingress

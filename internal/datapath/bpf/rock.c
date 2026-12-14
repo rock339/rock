@@ -9,6 +9,7 @@
 
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
+#include <linux/in.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/tcp.h>
@@ -366,16 +367,21 @@ static __always_inline void apply_result(struct __sk_buff *skb, __s64 result)
 
 static __always_inline int handle(struct __sk_buff *skb, int egress)
 {
+	struct ethhdr eth = {};
+	struct rock_tuple t = {};
+	__u32 l3 = sizeof(struct ethhdr);
+	__u32 l4 = 0;
+	__u16 proto = 0;
+	__u8 ipver = 0;
+
 	/* On WAN egress only locally generated packets belong to this role.
 	 * Forwarded packets already received their decision on LAN ingress. */
 	if (egress && skb->ingress_ifindex != 0)
 		return TC_ACT_OK;
 
-	struct ethhdr eth = {};
 	if (bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)))
 		goto parse_error;
-	__u32 l3 = sizeof(eth);
-	__u16 proto = bpf_ntohs(eth.h_proto);
+	proto = bpf_ntohs(eth.h_proto);
 	if (proto == ETH_P_8021Q) {
 		__be16 inner = 0;
 		if (bpf_skb_load_bytes(skb, 16, &inner, sizeof(inner)))
@@ -384,9 +390,6 @@ static __always_inline int handle(struct __sk_buff *skb, int egress)
 		l3 = 18;
 	}
 
-	struct rock_tuple t = {};
-	__u32 l4 = 0;
-	__u8 ipver = 0;
 	if (proto == ETH_P_IP) {
 		struct iphdr ip = {};
 		if (bpf_skb_load_bytes(skb, l3, &ip, sizeof(ip)))

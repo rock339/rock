@@ -25,6 +25,10 @@ clang/bpftool: absent at the start of the task
 | Trace block | `./bin/rock trace ... --dip 1.1.1.1 --dport 23` | `block via match set 3` |
 | Doctor (this host) | `./bin/rock doctor` | exit 1: BTF, cap_bpf, cap_net_admin, ebpf_object FAIL; cap_sys_admin WARN |
 | Run without object | `./bin/rock run -c examples/p1.conf` | exit 1: `ErrObjectMissing` with `make ebpf` hint |
+| Vet | `go vet ./...` | PASS |
+| Reload (api-only) | `kill -HUP <rockd>` | log: `reload: api-only mode, no policy to publish`; SIGTERM exits 0 |
+| Bad config | `rock validate -c examples/bad.conf` | exit 1 with `3:3: expected "key: value"` |
+| Unimplemented rule | `rock validate -c examples/full.conf` | exit 1 with `domain() is not part of P1` |
 | API discovery | `rockd --api-only` + `curl /api` | 200, `api=rock` |
 | API auth | `curl /api/v1/health` (no token) | 401 `authentication_required` |
 | API auth | `curl -H 'Authorization: Bearer test-token' ...` | 200 `{"status":"ok"}` |
@@ -37,11 +41,17 @@ clang/bpftool: absent at the start of the task
 make ebpf
 ```
 
-Requires clang with the BPF target and `libbpf-dev`. At the start of the task
-the container had no compiler and the only reachable Debian mirror served at
-roughly 25 kB/s, so the toolchain install was started in the background and the
-object could not be produced within the working window. This is a **blocker**,
-not a passing check. The Go tree builds and all P0 logic runs without it.
+Requires clang with the BPF target and `libbpf-dev`. The container had no
+compiler. `apt-get install clang libbpf-dev` was attempted through the sandbox
+HTTP proxy against `deb.debian.org`; measured throughput was about **2.5 kB/s**
+(`libclang-cpp19`, 13.2 MB, took over 15 minutes; `libasan8`, 2.7 MB, was still
+incomplete after another 10 minutes). The install was stopped after roughly 40
+minutes because LLVM's remaining libraries would have taken hours. This is a
+**blocker**, not a passing check. No `rock_bpfel.o` is committed; the Go tree
+builds and all P0 logic runs without it.
+
+`go test -race` could not run either: the container has `CGO_ENABLED=0` and no
+C compiler, and `-race` requires cgo.
 
 Expected on a prepared host:
 
