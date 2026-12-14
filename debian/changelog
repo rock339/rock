@@ -1,0 +1,10 @@
+rock (0.1.0-1) unstable; urgency=medium
+
+  * Initial release.
+  * tc/eBPF transparent redirect with tproxy relay and rockns isolation.
+  * DNS interception, cache, request/response routing and realip bitmap.
+  * direct, SOCKS5 and Shadowsocks 2022 outbounds with health-checked groups.
+  * Accounts, sessions, audit, settings, tokens, SSE and an embedded console.
+  * Debian packaging (systemd unit, sysctl, /etc/rock/config.conf).
+
+ -- rock maintainers <rock-maintainers@example.invalid>  Tue, 15 Dec 2026 00:00:00 +0800

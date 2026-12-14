@@ -31,7 +31,7 @@ import (
 )
 
 // Version is overridden with -ldflags at release time.
-var Version = "0.1.0-p5"
+var Version = "0.1.0"
 
 const usage = `rock - transparent traffic splitter
 
@@ -425,6 +425,7 @@ func cmdRun(args []string, defaultConfig string) int {
 	object := fs.String("object", "", "path to rock_bpfel.o (default: embedded)")
 	stateDir := fs.String("state-dir", defaultStateDir, "directory holding rock.db (accounts, settings, audit)")
 	noUI := fs.Bool("no-ui", false, "disable the embedded web console")
+	uiDir := fs.String("ui-dir", "", "serve the console from this directory instead of the embedded assets")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -531,6 +532,7 @@ func cmdRun(args []string, defaultConfig string) int {
 		Store:                  st,
 		ConfigWrite:            cfg.API.ConfigWrite,
 		UI:                     cfg.API.UI && !*noUI,
+		UIDir:                  *uiDir,
 		ConfigPath:             *path,
 		Artifact:               func() *compiler.Artifact { return art },
 		Runtime: func() map[string]any {

@@ -1,22 +1,40 @@
 package api
 
 import (
+	"io/fs"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/rockproxy/rock/web"
 )
 
+// uiFS prefers an external UI directory (OpenWrt rock-ui package) and falls
+// back to the assets embedded in the binary.
+func uiFS(opts Options) fs.FS {
+	if opts.UIDir != "" {
+		if st, err := os.Stat(filepath.Join(opts.UIDir, "index.html")); err == nil && !st.IsDir() {
+			return os.DirFS(opts.UIDir)
+		}
+	}
+	if web.Available() {
+		return web.FS()
+	}
+	return nil
+}
+
 func uiPath(opts Options) string {
-	if opts.UI && web.Available() {
+	if opts.UI && uiFS(opts) != nil {
 		return "/ui/"
 	}
 	return ""
 }
 
 func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
-	if !s.opts.UI || !web.Available() {
+	fsys := uiFS(s.opts)
+	if !s.opts.UI || fsys == nil {
 		writeError(w, http.StatusNotImplemented, "capability_not_supported",
 			"this build has no web console (or api.ui is false)", nil)
 		return
@@ -37,7 +55,6 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "invalid asset path", nil)
 		return
 	}
-	fsys := web.FS()
 	f, err := fsys.Open(path.Clean(rel))
 	if err != nil {
 		// Hash routing means everything outside /ui/ assets is unknown.

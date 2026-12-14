@@ -18,7 +18,7 @@ P5 adds the persistent control plane and the web console:
 | Step | Command | Result |
 |---|---|---|
 | Build/vet | `go build ./...`, `go vet ./...` | PASS |
-| Go tests | `go test ./...` | PASS, 17 packages, 132 test functions |
+| Go tests | `go test ./...` | PASS, 17 packages, 133 test functions |
 | Noui build | `go build -tags noui -o bin/rock-noui ./cmd/rock` | PASS |
 | Noui tests | `go test -tags noui ./...` | PASS (console asset assertions skip) |
 | Frontend unit | `cd web && npm test` | PASS, 12 tests |

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl stop rock.service >/dev/null 2>&1 || true
+    systemctl disable rock.service >/dev/null 2>&1 || true
+fi
+
+if [ "$1" = purge ]; then
+    rm -rf /var/lib/rock /etc/rock
+fi
+
+#DEBHELPER#
+
+exit 0

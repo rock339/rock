@@ -567,6 +567,27 @@ func TestSessionCookieSecureOnTLS(t *testing.T) {
 	}
 }
 
+func TestExternalUIDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>external-rock-ui</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t, func(o *Options) { o.UIDir = dir })
+	resp, err := http.Get(e.srv.URL + "/ui/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "external-rock-ui") {
+		t.Fatalf("external ui = %d %s", resp.StatusCode, raw)
+	}
+	_, disc := e.do(http.MethodGet, "/api", nil, nil)
+	if disc["capabilities"].(map[string]any)["web_ui"] != true {
+		t.Fatalf("capabilities = %v", disc["capabilities"])
+	}
+}
+
 func TestSetupPeerRestriction(t *testing.T) {
 	cases := map[string]bool{
 		"127.0.0.1:1234":   true,

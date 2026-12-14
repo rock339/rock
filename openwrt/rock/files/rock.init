@@ -1,0 +1,30 @@
+#!/bin/sh /etc/rc.common
+# procd init for rock (OpenWrt 24.10).
+USE_PROCD=1
+START=19
+STOP=89
+
+start_service() {
+	mkdir -p /etc/rock/state /etc/rock
+	[ -f /etc/sysctl.d/99-rock.conf ] && sysctl -p /etc/sysctl.d/99-rock.conf >/dev/null 2>&1
+
+	procd_open_instance
+	procd_set_param command /usr/bin/rock run \
+		-c /etc/rock/config.conf \
+		--state-dir /etc/rock/state \
+		--ui-dir /usr/share/rock/ui
+	procd_set_param respawn 3600 5 5
+	procd_set_param file /etc/rock/config.conf
+	procd_set_param limits core="0 0"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+reload_service() {
+	procd_send_signal rock HUP
+}
+
+service_triggers() {
+	procd_add_reload_trigger "rock"
+}

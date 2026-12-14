@@ -15,7 +15,6 @@ import (
 	"github.com/rockproxy/rock/internal/config"
 	"github.com/rockproxy/rock/internal/dns"
 	"github.com/rockproxy/rock/internal/store"
-	"github.com/rockproxy/rock/web"
 )
 
 // Options configures the HTTP listener.
@@ -37,6 +36,8 @@ type Options struct {
 	ConfigWrite bool
 	// UI enables the embedded web console.
 	UI bool
+	// UIDir serves the console from an external directory (OpenWrt rock-ui).
+	UIDir string
 	// ConfigPath is the primary config file shown by the config endpoints.
 	ConfigPath string
 	// Artifact returns the live compiled policy for /rules and /routing/trace.
@@ -175,7 +176,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/ui/", s.handleUI)
 
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" && s.opts.UI && web.Available() {
+		if r.URL.Path == "/" && s.opts.UI && uiFS(s.opts) != nil {
 			http.Redirect(w, r, "/ui/", http.StatusSeeOther)
 			return
 		}
@@ -266,7 +267,7 @@ func (s *Server) capabilities() map[string]any {
 		"events":         true,
 		"logs":           true,
 		"routing_trace":  s.opts.Artifact != nil,
-		"web_ui":         s.opts.UI && web.Available(),
+		"web_ui":         s.opts.UI && uiFS(s.opts) != nil,
 		"fakeip":         false,
 	}
 }
