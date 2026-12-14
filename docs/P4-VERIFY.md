@@ -79,3 +79,5 @@ Config: `global.tcp_check_url`, `tcp_check_http_method`, `udp_check_dns`,
 - Health state is per-process and not persisted across restarts.
 - Probe traffic through the proxy uses rock's own `SO_MARK`, so it bypasses the
   WAN egress hook as intended.
+- Reload swaps policy and DNS matching but does not rebuild the checker; changes
+  to check targets/interval/tolerance require a restart.
