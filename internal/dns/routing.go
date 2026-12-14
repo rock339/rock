@@ -193,6 +193,28 @@ func BuildRouting(cfg *config.Config, upstreams map[string]bool) (*Routing, erro
 	return r, nil
 }
 
+// Referenced lists every upstream name used by rules or fallbacks.
+func (r *Routing) Referenced() map[string]bool {
+	out := map[string]bool{}
+	add := func(name string) {
+		if name != "" && name != "accept" && name != "reject" {
+			out[name] = true
+		}
+	}
+	for _, rule := range r.request {
+		add(rule.out)
+	}
+	add(r.reqFall)
+	for _, rule := range r.response {
+		add(rule.out)
+		for name := range rule.upstreams {
+			add(name)
+		}
+	}
+	add(r.respFall)
+	return out
+}
+
 func (r *Routing) PickRequest(qname string, qtype uint16) string {
 	for _, rule := range r.request {
 		if rule.names != nil && !matchName(qname, rule.names) {

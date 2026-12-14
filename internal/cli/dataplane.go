@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"time"
 
 	"github.com/rockproxy/rock/internal/compiler"
 	"github.com/rockproxy/rock/internal/config"
@@ -177,37 +176,15 @@ func startDataplane(ctx context.Context, cfg *config.Config, art *compiler.Artif
 		return fail(fmt.Errorf("udp tproxy source: %w", err))
 	}
 	src.Listen = setup.ListenTransparent
-	upstreams := map[string]dns.Upstream{}
-	names := map[string]bool{}
-	for name, raw := range cfg.DNS.Upstreams {
-		up, err := dns.NewUpstream(name, raw)
-		if err != nil {
-			return fail(err)
-		}
-		upstreams[name] = up
-		names[name] = true
-	}
-	dnsRouting, err := dns.BuildRouting(cfg, names)
-	if err != nil {
-		return fail(err)
-	}
-	matcher, err := domain.Build(art.Domains)
-	if err != nil {
-		return fail(err)
-	}
-	dh := &dns.Handler{
-		Routing:    dnsRouting,
-		Cache:      dns.NewCache(cfg.DNS.MaxSize),
-		Matcher:    matcher,
-		Upstreams:  upstreams,
-		Optimistic: time.Duration(cfg.DNS.OptimisticTTL) * time.Second,
-		StaleReply: uint32(cfg.DNS.StaleReplyTTL),
-		Log:        logf,
-	}
+	var projector dns.Projector
 	if p, ok := b.(interface {
 		UpdateDomainBitmap(netip.Addr, [32]uint32) error
 	}); ok {
-		dh.Projector = p
+		projector = p
+	}
+	dh, err := newDNSHandler(cfg, art, projector, logf)
+	if err != nil {
+		return fail(err)
 	}
 	h.DNS = dh
 

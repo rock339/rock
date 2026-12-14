@@ -115,6 +115,52 @@ func (c *Cache) Refreshing(name string, qtype uint16) bool {
 	return ok && e.refreshing
 }
 
+// Entry is one observable cache record.
+type Entry struct {
+	Name       string
+	QType      uint16
+	Stored     time.Time
+	Expiry     time.Time
+	Bitmap     []uint32
+	IPs        []netip.Addr
+	Refreshing bool
+}
+
+// Entries returns a copy of the cache for the API.
+func (c *Cache) Entries() []Entry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]Entry, 0, len(c.m))
+	for k, e := range c.m {
+		out = append(out, Entry{
+			Name:       k.name,
+			QType:      k.qtype,
+			Stored:     e.stored,
+			Expiry:     e.expiry,
+			Bitmap:     append([]uint32(nil), e.bitmap...),
+			IPs:        append([]netip.Addr(nil), e.ips...),
+			Refreshing: e.refreshing,
+		})
+	}
+	return out
+}
+
+// Flush empties the cache and returns how many entries were dropped.
+func (c *Cache) Flush() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := len(c.m)
+	c.m = map[cacheKey]*cacheEntry{}
+	return n
+}
+
+// Len reports the number of cached names.
+func (c *Cache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.m)
+}
+
 // Snapshot returns all cached entries for bitmap re-projection after reload.
 func (c *Cache) Snapshot() []struct {
 	Name   string

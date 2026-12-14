@@ -7,13 +7,19 @@ BPF_INC := -I/usr/include -I/usr/include/$(ARCH)-linux-gnu
 OBJ := internal/datapath/bpf/rock_bpfel.o
 SRC := internal/datapath/bpf/rock.c
 
-.PHONY: all build ebpf test spec vet fmt clean doctor
+.PHONY: all build ebpf test spec vet fmt clean doctor webtest noui
 
 all: build
 
 build:
 	$(GO) build -trimpath -o bin/rock ./cmd/rock
 	$(GO) build -trimpath -o bin/rockd ./cmd/rockd
+
+noui:
+	$(GO) build -tags noui -trimpath -o bin/rock-noui ./cmd/rock
+
+webtest:
+	cd web && npm test
 
 ebpf: $(OBJ)
 

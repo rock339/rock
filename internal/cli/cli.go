@@ -6,6 +6,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"log"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -29,7 +31,7 @@ import (
 )
 
 // Version is overridden with -ldflags at release time.
-var Version = "0.1.0-p0"
+var Version = "0.1.0-p5"
 
 const usage = `rock - transparent traffic splitter
 
@@ -87,6 +89,9 @@ func loadAndCompile(path string) (*config.Config, *compiler.Artifact, error) {
 		return nil, nil, err
 	}
 	if err := config.ValidateDNS(cfg); err != nil {
+		return nil, nil, err
+	}
+	if err := checkDNSUpstreams(cfg); err != nil {
 		return nil, nil, err
 	}
 	dnsNames := map[string]bool{}
@@ -418,17 +423,14 @@ func cmdRun(args []string, defaultConfig string) int {
 	apiOnly := fs.Bool("api-only", false, "run the control plane without loading the datapath")
 	listen := fs.String("listen", "", "override api.listen")
 	object := fs.String("object", "", "path to rock_bpfel.o (default: embedded)")
+	stateDir := fs.String("state-dir", defaultStateDir, "directory holding rock.db (accounts, settings, audit)")
+	noUI := fs.Bool("no-ui", false, "disable the embedded web console")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *path == "" {
 		f, _ := filepath.Abs("rock.conf")
 		*path = f
-	}
-	cfg, art, err := loadAndCompile(*path)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "invalid config:", err)
-		return 1
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -437,20 +439,81 @@ func cmdRun(args []string, defaultConfig string) int {
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
 
-	dsStatus := "disabled (api-only)"
-	var dp *dpHandle
-	if !*apiOnly {
-		h, err := startDataplane(ctx, cfg, art, *object)
+	st, statePath, err := openStoreWithFallback(*stateDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "state:", err)
+		return 1
+	}
+	defer st.Close()
+	go sweepSessions(ctx, st)
+
+	cfg, art, err := loadAndCompileWithStore(ctx, st, *path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid config:", err)
+		return 1
+	}
+	rev := configRevision(*path)
+	logf := func(format string, args ...any) { log.Printf(format, args...) }
+
+	var (
+		dp       *dpHandle
+		dh       *dns.Handler
+		dsStatus = "disabled (api-only)"
+	)
+
+	// reload re-reads the config file plus persisted settings overrides.
+	reload := func() error {
+		newCfg, newArt, err := loadAndCompileWithStore(ctx, st, *path)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return err
 		}
-		dp = h
-		defer dp.Close()
-		go sweepLoop(dp.Backend)
-		dsStatus = dp.Status
-		fmt.Printf("datapath: ready, generation %d, %d match sets, %s\n",
-			dp.Manager.Generation(), art.RuleCount(), dsStatus)
+		if newCfg.API.Listen != cfg.API.Listen || newCfg.API.Secret != cfg.API.Secret {
+			return fmt.Errorf("api.listen/api.secret changes require a restart")
+		}
+		if newCfg.API.UI != cfg.API.UI || newCfg.API.ConfigWrite != cfg.API.ConfigWrite ||
+			newCfg.API.AllowAnonymousLoopback != cfg.API.AllowAnonymousLoopback {
+			return fmt.Errorf("api.ui/api.config_write/api.allow_anonymous_loopback changes require a restart")
+		}
+		if newCfg.Global.TPROXYPort != cfg.Global.TPROXYPort {
+			return fmt.Errorf("global.tproxy_port changes require a restart")
+		}
+		if newCfg.DNS.Listen != cfg.DNS.Listen {
+			return fmt.Errorf("dns.listen changes require a restart")
+		}
+		if !topologyEqual(cfg, newCfg) {
+			return fmt.Errorf("outbound or group changes require a restart (proxy.Router is built at startup)")
+		}
+		if dp != nil {
+			if err := dp.Update(ctx, newArt); err != nil {
+				return err
+			}
+		}
+		if dh != nil {
+			if err := refreshDNSHandler(dh, newCfg, newArt); err != nil {
+				return err
+			}
+		}
+		cfg, art = newCfg, newArt
+		rev = configRevision(*path)
+		return nil
+	}
+	writeConfig := func(content string) error {
+		if err := validateConfigContent(content); err != nil {
+			return err
+		}
+		backup, err := replaceConfig(*path, content)
+		if err != nil {
+			return err
+		}
+		if err := reload(); err != nil {
+			if backup != "" {
+				if rbErr := os.Rename(backup, *path); rbErr == nil {
+					_ = reload()
+				}
+			}
+			return err
+		}
+		return nil
 	}
 
 	addr := cfg.API.Listen
@@ -462,12 +525,78 @@ func cmdRun(args []string, defaultConfig string) int {
 		Secret:                 cfg.API.Secret,
 		AllowAnonymousLoopback: cfg.API.AllowAnonymousLoopback,
 		Version:                Version,
-		ConfigRevision:         art.Hash[:16],
+		ConfigRevision:         rev,
+		Revision:               func() string { return rev },
 		DatapathStatus:         func() string { return dsStatus },
+		Store:                  st,
+		ConfigWrite:            cfg.API.ConfigWrite,
+		UI:                     cfg.API.UI && !*noUI,
+		ConfigPath:             *path,
+		Artifact:               func() *compiler.Artifact { return art },
+		Runtime: func() map[string]any {
+			out := map[string]any{
+				"pid":        os.Getpid(),
+				"config":     *path,
+				"state_dir":  statePath,
+				"dns_listen": cfg.DNS.Listen,
+				"api_only":   *apiOnly,
+			}
+			if dp != nil {
+				out["generation"] = dp.Manager.Generation()
+			}
+			return out
+		},
+		Reload:         reload,
+		ValidateConfig: validateConfigContent,
+		WriteConfig:    writeConfig,
+		DNSUpstreams:   func() map[string]string { return cfg.DNS.Upstreams },
+		Groups:         func() []config.Group { return cfg.Groups },
 	})
+	log.SetOutput(io.MultiWriter(os.Stderr, srv.Logs()))
+
+	if *apiOnly {
+		dh, err = newDNSHandler(cfg, art, nil, logf)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "dns:", err)
+			return 1
+		}
+	} else {
+		h, err := startDataplane(ctx, cfg, art, *object)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		dp = h
+		defer dp.Close()
+		go sweepLoop(dp.Backend)
+		dsStatus = dp.Status
+		dh = dp.DNS
+		fmt.Printf("datapath: ready, generation %d, %d match sets, %s\n",
+			dp.Manager.Generation(), art.RuleCount(), dsStatus)
+	}
+
+	if cfg.DNS.Listen != "" {
+		if cfg.DNS.RequestFallback == "" || cfg.DNS.RequestFallback == "asis" {
+			fmt.Fprintln(os.Stderr, "warning: dns.listen with an asis request fallback answers SERVFAIL; "+
+				"set dns.routing.request fallback to a named upstream")
+		}
+		dnsSrv, err := startDNSListener(ctx, dh, cfg.DNS.Listen, logf)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer dnsSrv.Close()
+		fmt.Printf("dns.listen: %s (udp+tcp)\n", dnsSrv.Addr())
+	}
+	srv.SetDNS(dh)
+
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(ctx) }()
 	fmt.Printf("rock %s: api on http://%s (datapath %s)\n", Version, addr, dsStatus)
+	if cfg.API.UI && !*noUI {
+		fmt.Printf("web console: http://%s/ui/\n", addr)
+	}
+	fmt.Printf("state: %s\n", filepath.Join(statePath, "rock.db"))
 
 	for {
 		select {
@@ -481,25 +610,16 @@ func cmdRun(args []string, defaultConfig string) int {
 			}
 			return 0
 		case <-hup:
-			if dp == nil {
-				fmt.Fprintln(os.Stderr, "reload: api-only mode, no policy to publish")
-				continue
-			}
-			newCfg, newArt, err := loadAndCompile(*path)
-			if err != nil {
+			if err := reload(); err != nil {
 				fmt.Fprintf(os.Stderr, "reload rejected (old policy stays active): %v\n", err)
 				continue
 			}
-			if newCfg.API.Listen != cfg.API.Listen || newCfg.API.Secret != cfg.API.Secret {
-				fmt.Fprintln(os.Stderr, "reload: api.listen/api.secret changes require a restart; listener unchanged")
+			if dp != nil {
+				fmt.Printf("reload: generation %d, %d match sets, revision %s\n",
+					dp.Manager.Generation(), art.RuleCount(), art.Hash[:16])
+			} else {
+				fmt.Printf("reload: %d match sets, revision %s\n", art.RuleCount(), art.Hash[:16])
 			}
-			if err := dp.Update(ctx, newArt); err != nil {
-				fmt.Fprintf(os.Stderr, "reload failed (old policy stays active): %v\n", err)
-				continue
-			}
-			cfg, art = newCfg, newArt
-			fmt.Printf("reload: generation %d, %d match sets, revision %s\n",
-				dp.Manager.Generation(), art.RuleCount(), art.Hash[:16])
 		}
 	}
 }
