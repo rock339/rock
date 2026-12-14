@@ -14,7 +14,7 @@ func TestStructSizes(t *testing.T) {
 		{"MatchSet", unsafe.Sizeof(MatchSet{}), 32},
 		{"Tuple", unsafe.Sizeof(Tuple{}), 40},
 		{"ConnState", unsafe.Sizeof(ConnState{}), 32},
-		{"Params", unsafe.Sizeof(Params{}), 28},
+		{"Params", unsafe.Sizeof(Params{}), 40},
 		{"LPMKey", unsafe.Sizeof(LPMKey{}), 20},
 	}
 	for _, c := range cases {
@@ -58,5 +58,17 @@ func TestLogicalClassification(t *testing.T) {
 	}
 	if (MatchSet{Outbound: OutboundDirect}).IsLogical() {
 		t.Fatal("direct must not be logical")
+	}
+}
+
+func TestRedirectSizes(t *testing.T) {
+	if got := unsafe.Sizeof(Params{}); got != 40 {
+		t.Errorf("Params size = %d, want 40", got)
+	}
+	if got := unsafe.Sizeof(RedirectKey{}); got != 32 {
+		t.Errorf("RedirectKey size = %d, want 32", got)
+	}
+	if got := unsafe.Sizeof(RedirectEntry{}); got != 32 {
+		t.Errorf("RedirectEntry size = %d, want 32", got)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -19,9 +18,9 @@ import (
 	"github.com/rockproxy/rock/internal/api"
 	"github.com/rockproxy/rock/internal/compiler"
 	"github.com/rockproxy/rock/internal/config"
-	"github.com/rockproxy/rock/internal/ctrl"
 	"github.com/rockproxy/rock/internal/datapath"
 	"github.com/rockproxy/rock/internal/doctor"
+	"github.com/rockproxy/rock/internal/outbound"
 	"github.com/rockproxy/rock/internal/policy"
 	"github.com/rockproxy/rock/pkg/ebpfabi"
 )
@@ -83,6 +82,14 @@ func loadAndCompile(path string) (*config.Config, *compiler.Artifact, error) {
 	}
 	if err := config.ValidateDNS(cfg); err != nil {
 		return nil, nil, err
+	}
+	for _, o := range cfg.Outbounds {
+		if o.Link == "" {
+			continue
+		}
+		if err := outbound.Validate(o.Link); err != nil {
+			return nil, nil, fmt.Errorf("outbound %q: %w", o.Name, err)
+		}
 	}
 	art, err := compiler.Compile(cfg)
 	if err != nil {
@@ -344,31 +351,19 @@ func cmdRun(args []string, defaultConfig string) int {
 	defer signal.Stop(hup)
 
 	dsStatus := "disabled (api-only)"
-	var mgr *ctrl.Manager
+	var dp *dpHandle
 	if !*apiOnly {
-		b := datapath.New()
-		if err := b.Load(ctx, datapath.Options{
-			ObjectPath:    *object,
-			TPROXYPort:    uint32(cfg.Global.TPROXYPort),
-			SoMark:        cfg.Global.SoMark,
-			ConnStateSize: cfg.Global.ConnStateSize,
-		}); err != nil {
-			fmt.Fprintln(os.Stderr, "datapath:", err)
+		h, err := startDataplane(ctx, cfg, art, *object)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
-		defer b.Close()
-		mgr = ctrl.NewManager(b)
-		if _, err := mgr.Apply(ctx, art); err != nil {
-			fmt.Fprintln(os.Stderr, "publish policy:", err)
-			return 1
-		}
-		if err := attachHooks(b, cfg); err != nil {
-			fmt.Fprintln(os.Stderr, "attach:", err)
-			return 1
-		}
-		go sweepLoop(b)
-		dsStatus = "ready"
-		fmt.Printf("datapath: loaded, generation %d, %d match sets\n", mgr.Generation(), art.RuleCount())
+		dp = h
+		defer dp.Close()
+		go sweepLoop(dp.Backend)
+		dsStatus = dp.Status
+		fmt.Printf("datapath: ready, generation %d, %d match sets, %s\n",
+			dp.Manager.Generation(), art.RuleCount(), dsStatus)
 	}
 
 	addr := cfg.API.Listen
@@ -399,7 +394,7 @@ func cmdRun(args []string, defaultConfig string) int {
 			}
 			return 0
 		case <-hup:
-			if mgr == nil {
+			if dp == nil {
 				fmt.Fprintln(os.Stderr, "reload: api-only mode, no policy to publish")
 				continue
 			}
@@ -411,47 +406,15 @@ func cmdRun(args []string, defaultConfig string) int {
 			if newCfg.API.Listen != cfg.API.Listen || newCfg.API.Secret != cfg.API.Secret {
 				fmt.Fprintln(os.Stderr, "reload: api.listen/api.secret changes require a restart; listener unchanged")
 			}
-			slot, err := mgr.Apply(ctx, newArt)
-			if err != nil {
+			if err := dp.Update(ctx, newArt); err != nil {
 				fmt.Fprintf(os.Stderr, "reload failed (old policy stays active): %v\n", err)
 				continue
 			}
 			cfg, art = newCfg, newArt
-			fmt.Printf("reload: generation %d published on slot %d (%d match sets, revision %s)\n",
-				mgr.Generation(), slot, art.RuleCount(), art.Hash[:16])
+			fmt.Printf("reload: generation %d, %d match sets, revision %s\n",
+				dp.Manager.Generation(), art.RuleCount(), art.Hash[:16])
 		}
 	}
-}
-
-// attachHooks binds tc to the configured interfaces. P1 attaches LAN ingress
-// and WAN egress only; bridges are used as-is (member expansion is P2).
-func attachHooks(b datapath.Backend, cfg *config.Config) error {
-	ctx := context.Background()
-	attached := 0
-	for _, name := range cfg.Global.LANInterfaces {
-		ifi, err := net.InterfaceByName(name)
-		if err != nil {
-			return fmt.Errorf("lan_interface %q: %w", name, err)
-		}
-		if err := b.Attach(ctx, datapath.Hook{Ifindex: ifi.Index, Ingress: true, Interface: name, Role: "lan"}); err != nil {
-			return err
-		}
-		attached++
-	}
-	for _, name := range cfg.Global.WANInterfaces {
-		ifi, err := net.InterfaceByName(name)
-		if err != nil {
-			return fmt.Errorf("wan_interface %q: %w", name, err)
-		}
-		if err := b.Attach(ctx, datapath.Hook{Ifindex: ifi.Index, Ingress: false, Interface: name, Role: "wan"}); err != nil {
-			return err
-		}
-		attached++
-	}
-	if attached == 0 {
-		fmt.Fprintln(os.Stderr, "warning: no lan_interface/wan_interface configured; policies are loaded but no hook is attached")
-	}
-	return nil
 }
 
 type connSweeper interface {

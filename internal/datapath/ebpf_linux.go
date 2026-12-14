@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 
 	"github.com/cilium/ebpf"
@@ -28,6 +29,8 @@ type EBPF struct {
 	lpm       *ebpf.Map
 	conn      *ebpf.Map
 	stats     *ebpf.Map
+	redirect  *ebpf.Map
+	listen    *ebpf.Map
 	// innerMax/innerFlags mirror the LPM template in the object. Map-in-map
 	// requires every inner map to match the template exactly.
 	innerMax   uint32
@@ -48,13 +51,15 @@ func (b *EBPF) Load(ctx context.Context, opts Options) error {
 		return fmt.Errorf("parse eBPF object: %w", err)
 	}
 	params := ebpfabi.Params{
-		TPROXYPort: opts.TPROXYPort,
-		Generation: opts.Generation,
-		SoMark:     opts.SoMark,
-		LanIfindex: opts.LANIfindex,
-		WanIfindex: opts.WANIfindex,
-		MaxRules:   ebpfabi.MaxMatchSets,
+		TPROXYPort:   opts.TPROXYPort,
+		Generation:   opts.Generation,
+		SoMark:       opts.SoMark,
+		LanIfindex:   opts.LANIfindex,
+		WanIfindex:   opts.WANIfindex,
+		MaxRules:     ebpfabi.MaxMatchSets,
+		Rock0Ifindex: opts.Rock0Ifindex,
 	}
+	copy(params.Rock0PeerMAC[:], opts.Rock0PeerMAC[:])
 	if v, ok := spec.Variables["PARAM"]; ok {
 		if err := v.Set(params); err != nil {
 			return fmt.Errorf("set PARAM: %w", err)
@@ -79,6 +84,8 @@ func (b *EBPF) Load(ctx context.Context, opts Options) error {
 	b.lpm = coll.Maps[ebpfabi.MapLPM]
 	b.conn = coll.Maps[ebpfabi.MapConnState]
 	b.stats = coll.Maps[ebpfabi.MapStats]
+	b.redirect = coll.Maps[ebpfabi.MapRedirect]
+	b.listen = coll.Maps[ebpfabi.MapListenSock]
 	b.innerMax = ebpfabi.MaxLPMEntries
 	b.innerFlags = unix.BPF_F_NO_PREALLOC
 	if spec.Maps[ebpfabi.MapLPM] != nil && spec.Maps[ebpfabi.MapLPM].InnerMap != nil {
@@ -86,13 +93,13 @@ func (b *EBPF) Load(ctx context.Context, opts Options) error {
 		b.innerMax = tpl.MaxEntries
 		b.innerFlags = tpl.Flags
 	}
-	for _, name := range []string{ebpfabi.MapRules, ebpfabi.MapRulesMeta, ebpfabi.MapActiveSlot, ebpfabi.MapLPM} {
+	for _, name := range []string{ebpfabi.MapRules, ebpfabi.MapRulesMeta, ebpfabi.MapActiveSlot, ebpfabi.MapLPM, ebpfabi.MapRedirect, ebpfabi.MapListenSock} {
 		if coll.Maps[name] == nil {
 			coll.Close()
 			return fmt.Errorf("object is missing map %q", name)
 		}
 	}
-	for _, name := range []string{ebpfabi.ProgIngress, ebpfabi.ProgEgress} {
+	for _, name := range []string{ebpfabi.ProgIngress, ebpfabi.ProgEgress, ebpfabi.ProgRock0Peer, ebpfabi.ProgRock0} {
 		if coll.Programs[name] == nil {
 			coll.Close()
 			return fmt.Errorf("object is missing program %q", name)
@@ -210,11 +217,16 @@ func (b *EBPF) Attach(ctx context.Context, hook Hook) error {
 	if b.coll == nil {
 		return ErrUnavailable
 	}
-	progName := ebpfabi.ProgIngress
+	progName := hook.Program
 	attach := ebpf.AttachTCXIngress
+	if progName == "" {
+		progName = ebpfabi.ProgIngress
+	}
 	if !hook.Ingress {
-		progName = ebpfabi.ProgEgress
 		attach = ebpf.AttachTCXEgress
+		if hook.Program == "" {
+			progName = ebpfabi.ProgEgress
+		}
 	}
 	prog := b.coll.Programs[progName]
 	if prog == nil {
@@ -241,6 +253,42 @@ func (b *EBPF) Detach(ctx context.Context) error {
 	}
 	b.links = nil
 	return first
+}
+
+// SetTCPListener publishes a listening socket into rock_listen_sock.
+func (b *EBPF) SetTCPListener(key uint32, ln *net.TCPListener) error {
+	if b.listen == nil || ln == nil {
+		return ErrUnavailable
+	}
+	rc, err := ln.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var updateErr error
+	if err := rc.Control(func(fd uintptr) {
+		updateErr = b.listen.Update(key, uint32(fd), ebpf.UpdateAny)
+	}); err != nil {
+		return err
+	}
+	return updateErr
+}
+
+// SetUDPListener publishes the dual-stack UDP tproxy socket.
+func (b *EBPF) SetUDPListener(pc *net.UDPConn) error {
+	if b.listen == nil || pc == nil {
+		return ErrUnavailable
+	}
+	rc, err := pc.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var updateErr error
+	if err := rc.Control(func(fd uintptr) {
+		updateErr = b.listen.Update(ebpfabi.ListenUDP, uint32(fd), ebpf.UpdateAny)
+	}); err != nil {
+		return err
+	}
+	return updateErr
 }
 
 func (b *EBPF) Stats(ctx context.Context) (map[uint32]uint64, error) {

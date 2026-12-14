@@ -7,9 +7,12 @@ This repository currently contains **P0 + P1**:
   api-standardize subset (discovery/health/version), dual-slot manager.
 - P1: tc ingress/egress eBPF program, connection state, LPM rule sets,
   direct/block forwarding, userspace loading and map programming.
+- P2: rockns + veth, tproxy listeners, eBPF redirect/reply path, userspace
+  TCP/UDP relay, direct/SOCKS5/SS2022 outbounds, groups (`fixed`/`select`).
 
-Not implemented yet: proxy redirect (tproxy), DNS interception, fakeip, domain
-bitmaps, process-name/MAC/DSCP matching, IPv6 extension headers, TCP offload.
+Not implemented yet: DNS interception, fakeip, domain bitmaps,
+process-name/MAC/DSCP matching, IPv6 extension headers, TCP offload, IPv6 TCP
+relay, health-checked `min*` policies.
 
 ## Build
 
@@ -41,7 +44,8 @@ builds; `rock run` exits with `ErrObjectMissing` and `rock doctor` reports
 ./bin/rock compile  -c examples/p1.conf --json
 ./bin/rock trace    -c examples/p1.conf --sip 192.168.1.10 --dip 1.1.1.1 --dport 23
 ./bin/rock doctor -c examples/p1.conf
-sudo ./bin/rock run -c examples/p1.conf
+./bin/rock validate -c examples/p2.conf
+sudo ./bin/rock run -c examples/p2.conf
 ```
 
 `rockd` is the daemon form and defaults to `/etc/rock/rock.conf`.
@@ -91,13 +95,22 @@ internal/doctor              kernel/BTF/capability/object checks
 internal/api                 HTTP control plane
 ```
 
+## Outbounds
+
+`outbound` accepts `socks5://[user:pass@]host:port` and SIP022
+`ss://BASE64URL(method:password)@host:port` with `2022-blake3-aes-128-gcm`,
+`2022-blake3-aes-256-gcm` or `2022-blake3-chacha20-poly1305`. Legacy AEAD is
+rejected. Groups support `fixed`, `select`, `random`; `min*` currently picks the
+first member.
+
 ## Verification status
 
 Unit tests, the CLI/API paths and `TestEmbeddedObjectSpec` (ELF/BTF parsing of
 the real object) run in the development environment. Verifier load, TC
 attachment and real forwarding require `CAP_BPF`/`CAP_NET_ADMIN`; `rock run`
 currently stops at the first map create with `EPERM`, before `BPF_PROG_LOAD`.
-See [docs/P1-VERIFY.md](docs/P1-VERIFY.md) for the exact commands and expected
+See [docs/P1-VERIFY.md](docs/P1-VERIFY.md) and
+[docs/P2-VERIFY.md](docs/P2-VERIFY.md) for the exact commands and expected
 results. The object itself does not use CO-RE, so it does not need kernel BTF;
 `rock doctor` still fails on missing BTF by decision D3.
 

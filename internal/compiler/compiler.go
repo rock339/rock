@@ -89,19 +89,38 @@ func assignOutbounds(cfg *config.Config) (map[string]uint8, error) {
 		"direct": ebpfabi.OutboundDirect,
 		"block":  ebpfabi.OutboundBlock,
 	}
-	for _, g := range cfg.Groups {
-		if _, dup := known[g.Name]; dup {
-			return nil, fmt.Errorf("group %q conflicts with a built-in outbound", g.Name)
+	var names []string
+	seen := map[string]bool{}
+	add := func(name string) error {
+		if name == "direct" || name == "block" {
+			return fmt.Errorf("outbound name %q is reserved", name)
 		}
-		known[g.Name] = 0 // assign below
+		if seen[name] {
+			return fmt.Errorf("duplicate outbound/group name %q", name)
+		}
+		seen[name] = true
+		names = append(names, name)
+		return nil
 	}
-	names := make([]string, 0, len(cfg.Groups))
+	for _, o := range cfg.Outbounds {
+		if o.Name == "direct" || o.Name == "block" {
+			if o.Link != "" {
+				return nil, fmt.Errorf("outbound %q: built-in names cannot be redefined", o.Name)
+			}
+			continue
+		}
+		if err := add(o.Name); err != nil {
+			return nil, err
+		}
+	}
 	for _, g := range cfg.Groups {
-		names = append(names, g.Name)
+		if err := add(g.Name); err != nil {
+			return nil, err
+		}
 	}
 	sort.Strings(names)
 	if len(names) > int(ebpfabi.OutboundGroupMax-ebpfabi.OutboundGroupMin)+1 {
-		return nil, fmt.Errorf("too many groups: %d", len(names))
+		return nil, fmt.Errorf("too many outbounds/groups: %d", len(names))
 	}
 	for i, n := range names {
 		known[n] = ebpfabi.OutboundGroupMin + uint8(i)
@@ -122,13 +141,6 @@ func assignOutbounds(cfg *config.Config) (map[string]uint8, error) {
 	return known, nil
 }
 
-// compileRule lowers one rule. Connector encoding:
-//   - alternatives inside one condition: LOGICAL_OR
-//   - the last alternative of a non-final condition: LOGICAL_AND
-//   - the last alternative of the final condition: the real outbound
-//
-// The kernel finalizes a subrule at every non-OR set; a failed subrule marks
-// the whole rule bad, which is exactly the "&&" semantics.
 func compileRule(r config.Rule, outbound uint8, mark uint32) ([]ebpfabi.MatchSet, []LPMSet, error) {
 	if len(r.Conditions) == 0 {
 		return nil, nil, fmt.Errorf("%s: empty rule", r.Pos)

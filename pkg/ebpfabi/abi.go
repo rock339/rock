@@ -16,13 +16,28 @@ const (
 	MapLPM        = "rock_lpm"
 	MapStats      = "rock_stats"
 	MapScratch    = "rock_scratch"
+	MapRedirect   = "rock_redirect_track"
+	MapListenSock = "rock_listen_sock"
 )
 
 // Program names.
 const (
-	ProgIngress = "rock_tc_ingress"
-	ProgEgress  = "rock_tc_egress"
+	ProgIngress   = "rock_tc_ingress"
+	ProgEgress    = "rock_tc_egress"
+	ProgRock0Peer = "rock_rock0peer_ingress"
+	ProgRock0     = "rock_rock0_ingress"
 )
+
+// Listen socket map keys.
+const (
+	ListenTCP4 uint32 = 0
+	ListenUDP  uint32 = 1
+	ListenTCP6 uint32 = 2
+)
+
+// TPROXYMark is written to skb->cb[0] on redirected packets and to skb->mark
+// inside the network namespace.
+const TPROXYMark uint32 = 0x8000000
 
 // MatchType mirrors enum rock_match_type.
 const (
@@ -117,15 +132,34 @@ type ConnState struct {
 
 // Params is the .rodata parameter block injected at load time.
 type Params struct {
-	TPROXYPort uint32
-	Generation uint16
-	HookRole   uint8 // 1 = lan ingress, 2 = wan egress
-	Pad        uint8
-	SoMark     uint32
-	LanIfindex uint32
-	WanIfindex uint32
-	MaxRules   uint32
-	Reserved   uint32
+	TPROXYPort   uint32
+	Generation   uint16
+	HookRole     uint8 // 1 = lan ingress, 2 = wan egress
+	Pad          uint8
+	SoMark       uint32
+	LanIfindex   uint32
+	WanIfindex   uint32
+	MaxRules     uint32
+	Reserved     uint32
+	Rock0Ifindex uint32
+	Rock0PeerMAC [6]byte
+	Pad2         [2]byte
+}
+
+// RedirectKey identifies the request direction of a redirected flow.
+type RedirectKey struct {
+	Sip [16]byte
+	Dip [16]byte
+}
+
+// RedirectEntry restores the reply path.
+type RedirectEntry struct {
+	Ifindex    uint32
+	Smac       [6]byte
+	Dmac       [6]byte
+	FromWAN    uint8
+	Pad        [3]byte
+	LastSeenNS uint64
 }
 
 // LPMKey is the key layout of every LPM trie. For IPv4 the address is

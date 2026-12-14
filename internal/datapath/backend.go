@@ -18,6 +18,8 @@ type Options struct {
 	WANIfindex    uint32
 	ConnStateSize uint32
 	MaxRules      uint32
+	Rock0Ifindex  uint32
+	Rock0PeerMAC  [6]byte
 }
 
 // Hook identifies one TC attachment point.
@@ -26,6 +28,9 @@ type Hook struct {
 	Ingress   bool
 	Interface string
 	Role      string
+	// Program overrides the default ingress/egress program, e.g. the
+	// rock0peer or rock0 programs.
+	Program string
 }
 
 // Backend is the datapath contract. The eBPF implementation talks to the

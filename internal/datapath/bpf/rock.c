@@ -47,6 +47,8 @@
 #define STATE_GOOD 1
 #define STATE_BAD 2
 
+#define TPROXY_MARK 0x8000000
+
 enum stat_key {
 	STAT_PARSE_ERROR = 0,
 	STAT_NO_MATCH = 1,
@@ -69,6 +71,9 @@ struct rock_params {
 	__u32 wan_ifindex;
 	__u32 max_rules;
 	__u32 reserved;
+	__u32 rock0_ifindex;
+	__u8 rock0peer_mac[6];
+	__u8 pad2[2];
 } __attribute__((packed));
 
 const volatile struct rock_params PARAM = {};
@@ -105,6 +110,20 @@ struct rock_conn_state {
 	__u16 generation;
 	__u16 slot;
 	__u32 reserved;
+} __attribute__((packed));
+
+struct rock_redirect_key {
+	__u8 sip[16];
+	__u8 dip[16];
+} __attribute__((packed));
+
+struct rock_redirect_entry {
+	__u32 ifindex;
+	__u8 smac[6];
+	__u8 dmac[6];
+	__u8 from_wan;
+	__u8 pad[7];
+	__u64 last_seen_ns;
 } __attribute__((packed));
 
 struct rock_lpm_key {
@@ -167,6 +186,21 @@ struct {
 	__type(key, struct rock_tuple);
 	__type(value, struct rock_conn_state);
 } rock_conn_state SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 65536);
+	__type(key, struct rock_redirect_key);
+	__type(value, struct rock_redirect_entry);
+} rock_redirect_track SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_SOCKMAP);
+	__uint(max_entries, 3);
+	__type(key, __u32);
+	__type(value, __u32);
+} rock_listen_sock SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -347,27 +381,50 @@ static __always_inline __s64 route(struct rock_tuple *t, __u8 ipver)
 	return ctx->result;
 }
 
-static __always_inline void apply_result(struct __sk_buff *skb, __s64 result)
+static __always_inline int redirect_to_rock0(struct __sk_buff *skb,
+					     struct rock_tuple *t,
+					     struct ethhdr *eth, int egress)
+{
+	struct rock_redirect_key key = {};
+	__builtin_memcpy(key.sip, t->sip, 16);
+	__builtin_memcpy(key.dip, t->dip, 16);
+	struct rock_redirect_entry e = {};
+	e.ifindex = skb->ifindex;
+	__builtin_memcpy(e.smac, eth->h_source, 6);
+	__builtin_memcpy(e.dmac, eth->h_dest, 6);
+	e.from_wan = (__u8)egress;
+	e.last_seen_ns = bpf_ktime_get_ns();
+	bpf_map_update_elem(&rock_redirect_track, &key, &e, BPF_ANY);
+
+	__u8 mac[6];
+	for (int i = 0; i < 6; i++)
+		mac[i] = PARAM.rock0peer_mac[i];
+	bpf_skb_store_bytes(skb, 0, mac, 6, 0);
+	skb->cb[0] = TPROXY_MARK;
+	return bpf_redirect(PARAM.rock0_ifindex, 0);
+}
+
+static __always_inline int apply_result(struct __sk_buff *skb, __s64 result,
+					struct rock_tuple *t,
+					struct ethhdr *eth, int egress)
 {
 	if (result < 0) {
 		bump(STAT_NO_MATCH);
-		return;
+		return TC_ACT_OK;
 	}
 	__u8 out = (__u8)(result & 0xff);
 	__u32 mark = (__u32)((result >> 8) & 0xffffffff);
 	if (out == OUTBOUND_DIRECT) {
 		skb->mark = mark;
 		bump(STAT_DIRECT);
-		return;
+		return TC_ACT_OK;
 	}
 	if (out == OUTBOUND_BLOCK) {
 		bump(STAT_BLOCK);
-		return;
+		return TC_ACT_SHOT;
 	}
-	/* P2 will redirect to tproxy here. P1 forwards so a misconfigured
-	 * outbound cannot silently blackhole traffic; the counter makes it
-	 * visible in /api/v1/runtime. */
 	bump(STAT_PROXY_PASSTHROUGH);
+	return redirect_to_rock0(skb, t, eth, egress);
 }
 
 static __always_inline int handle(struct __sk_buff *skb, int egress)
@@ -382,6 +439,8 @@ static __always_inline int handle(struct __sk_buff *skb, int egress)
 	/* On WAN egress only locally generated packets belong to this role.
 	 * Forwarded packets already received their decision on LAN ingress. */
 	if (egress && skb->ingress_ifindex != 0)
+		return TC_ACT_OK;
+	if (egress && PARAM.so_mark != 0 && skb->mark == PARAM.so_mark)
 		return TC_ACT_OK;
 
 	if (bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)))
@@ -450,10 +509,9 @@ static __always_inline int handle(struct __sk_buff *skb, int egress)
 	if (st) {
 		st->last_seen_ns = bpf_ktime_get_ns();
 		bump(STAT_CONN_REUSED);
-		apply_result(skb, (__s64)st->outbound | ((__s64)st->mark << 8));
-		if (st->outbound == OUTBOUND_BLOCK)
-			return TC_ACT_SHOT;
-		return TC_ACT_OK;
+		return apply_result(skb,
+				    (__s64)st->outbound | ((__s64)st->mark << 8),
+				    &t, &eth, egress);
 	}
 
 	__s64 result = route(&t, ipver);
@@ -471,10 +529,7 @@ static __always_inline int handle(struct __sk_buff *skb, int egress)
 		if (bpf_map_update_elem(&rock_conn_state, &t, &ns, BPF_NOEXIST))
 			bump(STAT_CONN_OVERFLOW);
 	}
-	apply_result(skb, result);
-	if (result >= 0 && (__u8)(result & 0xff) == OUTBOUND_BLOCK)
-		return TC_ACT_SHOT;
-	return TC_ACT_OK;
+	return apply_result(skb, result, &t, &eth, egress);
 
 parse_error:
 	bump(STAT_PARSE_ERROR);
@@ -491,6 +546,131 @@ SEC("tc")
 int rock_tc_egress(struct __sk_buff *skb)
 {
 	return handle(skb, 1);
+}
+
+
+/* Reply path: packets coming back from the userspace relay through rock0.
+ * Restore the original L2 header and inject them on the ingress queue of the
+ * interface the request came from. */
+SEC("tc")
+int rock_rock0_ingress(struct __sk_buff *skb)
+{
+	struct ethhdr eth = {};
+	if (bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)))
+		return TC_ACT_OK;
+	__u32 l3 = sizeof(eth);
+	__u16 proto = bpf_ntohs(eth.h_proto);
+	if (proto == ETH_P_8021Q) {
+		__be16 inner = 0;
+		if (bpf_skb_load_bytes(skb, 16, &inner, sizeof(inner)))
+			return TC_ACT_OK;
+		proto = bpf_ntohs(inner);
+		l3 = 18;
+	}
+
+	struct rock_tuple t = {};
+	__u32 l4 = 0;
+	if (proto == ETH_P_IP) {
+		struct iphdr ip = {};
+		if (bpf_skb_load_bytes(skb, l3, &ip, sizeof(ip)))
+			return TC_ACT_OK;
+		if (ip.version != 4 || ip.ihl < 5)
+			return TC_ACT_OK;
+		__builtin_memcpy(&t.sip[12], &ip.saddr, 4);
+		__builtin_memcpy(&t.dip[12], &ip.daddr, 4);
+		t.l4proto = ip.protocol;
+		l4 = l3 + (__u32)ip.ihl * 4;
+	} else if (proto == ETH_P_IPV6) {
+		struct ipv6hdr ip6 = {};
+		if (bpf_skb_load_bytes(skb, l3, &ip6, sizeof(ip6)))
+			return TC_ACT_OK;
+		if (ip6.version != 6)
+			return TC_ACT_OK;
+		if (ip6.nexthdr != IPPROTO_TCP && ip6.nexthdr != IPPROTO_UDP)
+			return TC_ACT_OK;
+		__builtin_memcpy(t.sip, &ip6.saddr, 16);
+		__builtin_memcpy(t.dip, &ip6.daddr, 16);
+		t.l4proto = ip6.nexthdr;
+		l4 = l3 + sizeof(ip6);
+	} else {
+		return TC_ACT_OK;
+	}
+	if (t.l4proto == IPPROTO_TCP) {
+		struct tcphdr th = {};
+		if (bpf_skb_load_bytes(skb, l4, &th, sizeof(th)))
+			return TC_ACT_OK;
+		t.sport = th.source;
+		t.dport = th.dest;
+	} else if (t.l4proto == IPPROTO_UDP) {
+		struct udphdr uh = {};
+		if (bpf_skb_load_bytes(skb, l4, &uh, sizeof(uh)))
+			return TC_ACT_OK;
+		t.sport = uh.source;
+		t.dport = uh.dest;
+	} else {
+		return TC_ACT_OK;
+	}
+
+	struct rock_redirect_key key = {};
+	__builtin_memcpy(key.sip, t.dip, 16);
+	__builtin_memcpy(key.dip, t.sip, 16);
+	struct rock_redirect_entry *e = bpf_map_lookup_elem(&rock_redirect_track, &key);
+	if (!e)
+		return TC_ACT_OK;
+	__u8 mac[12];
+	__builtin_memcpy(mac, e->smac, 6);
+	__builtin_memcpy(mac + 6, e->dmac, 6);
+	bpf_skb_store_bytes(skb, 0, mac, 12, 0);
+	return bpf_redirect(e->ifindex, BPF_F_INGRESS);
+}
+
+/* Namespace side: only packets marked by the redirect path reach here.
+ * Set the fwmark used by the policy route and bind the packet to the tproxy
+ * listener socket. */
+SEC("tc")
+int rock_rock0peer_ingress(struct __sk_buff *skb)
+{
+	if (skb->cb[0] != TPROXY_MARK)
+		return TC_ACT_SHOT;
+	skb->mark = TPROXY_MARK;
+
+	struct ethhdr eth = {};
+	if (bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)))
+		return TC_ACT_SHOT;
+	__u32 l3 = sizeof(eth);
+	__u16 proto = bpf_ntohs(eth.h_proto);
+	if (proto == ETH_P_8021Q) {
+		__be16 inner = 0;
+		if (bpf_skb_load_bytes(skb, 16, &inner, sizeof(inner)))
+			return TC_ACT_SHOT;
+		proto = bpf_ntohs(inner);
+		l3 = 18;
+	}
+	if (proto != ETH_P_IP && proto != ETH_P_IPV6)
+		return TC_ACT_SHOT;
+
+	__u32 key = 1; /* UDP shared by v4/v6 on a dual-stack socket */
+	__u8 is_tcp = 0;
+	if (proto == ETH_P_IP) {
+		struct iphdr ip = {};
+		if (bpf_skb_load_bytes(skb, l3, &ip, sizeof(ip)))
+			return TC_ACT_SHOT;
+		is_tcp = ip.protocol == IPPROTO_TCP;
+		key = is_tcp ? 0 : 1;
+	} else {
+		struct ipv6hdr ip6 = {};
+		if (bpf_skb_load_bytes(skb, l3, &ip6, sizeof(ip6)))
+			return TC_ACT_SHOT;
+		is_tcp = ip6.nexthdr == IPPROTO_TCP;
+		key = is_tcp ? 2 : 1;
+	}
+
+	struct bpf_sock *sock = bpf_map_lookup_elem(&rock_listen_sock, &key);
+	if (!sock)
+		return TC_ACT_SHOT;
+	int ret = bpf_sk_assign(skb, sock, 0);
+	bpf_sk_release(sock);
+	return ret == 0 ? TC_ACT_OK : TC_ACT_SHOT;
 }
 
 char _license[] SEC("license") = "GPL";

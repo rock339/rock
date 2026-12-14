@@ -26,6 +26,7 @@ func TestEmbeddedObjectSpec(t *testing.T) {
 	for _, name := range []string{
 		ebpfabi.MapRules, ebpfabi.MapRulesMeta, ebpfabi.MapActiveSlot,
 		ebpfabi.MapLPM, ebpfabi.MapConnState, ebpfabi.MapStats,
+		ebpfabi.MapRedirect, ebpfabi.MapListenSock,
 	} {
 		if spec.Maps[name] == nil {
 			t.Errorf("map %q missing from object", name)
@@ -49,10 +50,18 @@ func TestEmbeddedObjectSpec(t *testing.T) {
 			t.Errorf("rock_conn_state key/value = %d/%d, want 40/32", m.KeySize, m.ValueSize)
 		}
 	}
+	if m := spec.Maps[ebpfabi.MapRedirect]; m != nil {
+		if m.KeySize != 32 || m.ValueSize != 32 {
+			t.Errorf("rock_redirect_track key/value = %d/%d, want 32/32", m.KeySize, m.ValueSize)
+		}
+	}
+	if m := spec.Maps[ebpfabi.MapListenSock]; m != nil && m.ValueSize != 4 {
+		t.Errorf("rock_listen_sock value size = %d, want 4", m.ValueSize)
+	}
 	if spec.Variables["PARAM"] == nil {
 		t.Error("PARAM variable missing; userspace cannot inject parameters")
 	}
-	progs := []string{ebpfabi.ProgIngress, ebpfabi.ProgEgress}
+	progs := []string{ebpfabi.ProgIngress, ebpfabi.ProgEgress, ebpfabi.ProgRock0Peer, ebpfabi.ProgRock0}
 	for _, name := range progs {
 		if spec.Programs[name] == nil {
 			t.Errorf("program %q missing from object", name)
