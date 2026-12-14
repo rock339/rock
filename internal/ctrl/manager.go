@@ -38,6 +38,13 @@ func (m *Manager) Apply(ctx context.Context, a *compiler.Artifact) (slot uint32,
 		return 0, err
 	}
 	next := datapath.NextSlot(active)
+	// The inactive slot may contain domain bitmaps from an older rule
+	// generation. Clear it before it becomes active again.
+	if cleaner, ok := m.b.(interface{ ClearDomainSlot(uint32) error }); ok {
+		if err := cleaner.ClearDomainSlot(next); err != nil {
+			return 0, fmt.Errorf("clear domain bitmaps in slot %d: %w", next, err)
+		}
+	}
 	if err := m.b.ProgramPolicy(ctx, next, a); err != nil {
 		return 0, fmt.Errorf("program slot %d: %w", next, err)
 	}

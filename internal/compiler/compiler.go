@@ -436,33 +436,63 @@ func assignLPMIndices(a *Artifact) {
 	}
 }
 
+// hashArtifact builds the rule-set digest without fmt: at 1,000 rules the
+// per-rule Fprintf calls dominated compilation. The byte layout matches the
+// previous format exactly, so published revisions stay stable.
 func hashArtifact(a *Artifact) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "v=%d\n", a.Version)
+	buf := make([]byte, 0, 64+len(a.Outbounds)*16+len(a.Rules)*80)
+	buf = append(buf, 'v', '=')
+	buf = strconv.AppendInt(buf, int64(a.Version), 10)
+	buf = append(buf, '\n')
 	names := make([]string, 0, len(a.Outbounds))
 	for n := range a.Outbounds {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		fmt.Fprintf(h, "o:%s=%d\n", n, a.Outbounds[n])
+		buf = append(buf, 'o', ':')
+		buf = append(buf, n...)
+		buf = append(buf, '=')
+		buf = strconv.AppendUint(buf, uint64(a.Outbounds[n]), 10)
+		buf = append(buf, '\n')
 	}
 	for i, r := range a.Rules {
-		fmt.Fprintf(h, "r:%d:%d:%d:%d:%d:%x:%d\n", i, r.Type, r.Not, r.Outbound, r.Mark, r.Value, r.Flags)
+		buf = append(buf, 'r', ':')
+		buf = strconv.AppendInt(buf, int64(i), 10)
+		buf = append(buf, ':')
+		buf = strconv.AppendUint(buf, uint64(r.Type), 10)
+		buf = append(buf, ':')
+		buf = strconv.AppendUint(buf, uint64(r.Not), 10)
+		buf = append(buf, ':')
+		buf = strconv.AppendUint(buf, uint64(r.Outbound), 10)
+		buf = append(buf, ':')
+		buf = strconv.AppendUint(buf, uint64(r.Mark), 10)
+		buf = append(buf, ':')
+		buf = hex.AppendEncode(buf, r.Value[:])
+		buf = append(buf, ':')
+		buf = strconv.AppendUint(buf, uint64(r.Flags), 10)
+		buf = append(buf, '\n')
 	}
 	for _, d := range a.Domains {
-		fmt.Fprintf(h, "d:%d", d.RuleIndex)
+		buf = append(buf, 'd', ':')
+		buf = strconv.AppendInt(buf, int64(d.RuleIndex), 10)
 		for _, p := range d.Patterns {
-			fmt.Fprintf(h, ":%s=%s", p.Kind, p.Value)
+			buf = append(buf, ':')
+			buf = append(buf, p.Kind...)
+			buf = append(buf, '=')
+			buf = append(buf, p.Value...)
 		}
-		fmt.Fprintln(h)
+		buf = append(buf, '\n')
 	}
 	for i, set := range a.LPM {
-		fmt.Fprintf(h, "l:%d", i)
+		buf = append(buf, 'l', ':')
+		buf = strconv.AppendInt(buf, int64(i), 10)
 		for _, p := range set.Prefixes {
-			fmt.Fprintf(h, ":%s", p.String())
+			buf = append(buf, ':')
+			buf = p.AppendTo(buf)
 		}
-		fmt.Fprintln(h)
+		buf = append(buf, '\n')
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	sum := sha256.Sum256(buf)
+	return hex.EncodeToString(sum[:])
 }

@@ -54,6 +54,10 @@ func TestEmbeddedObjectSpec(t *testing.T) {
 		if m.KeySize != 32 || m.ValueSize != 32 {
 			t.Errorf("rock_redirect_track key/value = %d/%d, want 32/32", m.KeySize, m.ValueSize)
 		}
+		// LRU keeps the reply path working once every entry has been used.
+		if m.Type != ebpf.LRUHash {
+			t.Errorf("rock_redirect_track type = %v, want LRUHash", m.Type)
+		}
 	}
 	if m := spec.Maps[ebpfabi.MapDomainBits]; m != nil {
 		if m.KeySize != 20 || m.ValueSize != 128 {

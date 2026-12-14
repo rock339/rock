@@ -52,8 +52,15 @@ type Relay struct {
 
 	mu     sync.Mutex
 	flows  map[udpKey]*udpFlow
+	conns  map[net.Conn]struct{}
 	closed atomic.Bool
 	wg     sync.WaitGroup
+	dnsSem chan struct{}
+	// nowNS is a coarse wall clock refreshed by clockLoop. Reading it avoids
+	// time.Now on every datagram while keeping idle expiry accurate to one tick.
+	nowNS atomic.Int64
+	// dnsDrops counts queries dropped because every DNS worker was busy.
+	dnsDrops atomic.Uint64
 }
 
 type udpKey struct {
@@ -68,6 +75,22 @@ type udpFlow struct {
 	target    string
 	lastSeen  atomic.Int64
 	closeOnce sync.Once
+	replyHeld bool
+}
+
+type replyAcquirer interface {
+	AcquireReply(netip.AddrPort) (*net.UDPConn, error)
+	ReleaseReply(netip.AddrPort)
+}
+
+type packetReleaser interface {
+	ReleasePacket([]byte)
+}
+
+func (r *Relay) releasePacket(payload []byte) {
+	if pr, ok := r.UDP.(packetReleaser); ok {
+		pr.ReleasePacket(payload)
+	}
 }
 
 func (r *Relay) logf(format string, args ...any) {
@@ -85,10 +108,20 @@ func (r *Relay) idle() time.Duration {
 
 // Serve runs both listeners until ctx is cancelled or a listener fails.
 func (r *Relay) Serve(ctx context.Context) error {
+	r.mu.Lock()
 	if r.flows == nil {
 		r.flows = map[udpKey]*udpFlow{}
 	}
+	if r.conns == nil {
+		r.conns = map[net.Conn]struct{}{}
+	}
+	if r.dnsSem == nil {
+		r.dnsSem = make(chan struct{}, 32)
+	}
+	r.mu.Unlock()
+	r.nowNS.Store(time.Now().UnixNano())
 	errCh := make(chan error, 2)
+	go r.clockLoop(ctx)
 	if r.TCP != nil {
 		r.wg.Add(1)
 		go func() { defer r.wg.Done(); errCh <- r.serveTCP(ctx, r.TCP) }()
@@ -124,15 +157,46 @@ func (r *Relay) Close() {
 	if r.TCP6 != nil {
 		r.TCP6.Close()
 	}
-	if r.UDP != nil {
-		r.UDP.Close()
-	}
 	r.mu.Lock()
+	for c := range r.conns {
+		_ = c.Close()
+		delete(r.conns, c)
+	}
 	for k, f := range r.flows {
-		f.closeOnce.Do(func() { f.pc.Close() })
+		r.closeFlow(f)
 		delete(r.flows, k)
 	}
 	r.mu.Unlock()
+	if r.UDP != nil {
+		r.UDP.Close()
+	}
+}
+
+// closeFlow closes the outbound socket and releases the reply-socket
+// reference. Caller holds r.mu.
+func (r *Relay) closeFlow(f *udpFlow) {
+	f.closeOnce.Do(func() { _ = f.pc.Close() })
+	if f.replyHeld {
+		if ra, ok := r.UDP.(replyAcquirer); ok {
+			ra.ReleaseReply(f.dst)
+		}
+		f.replyHeld = false
+	}
+}
+
+// clockLoop refreshes nowNS twice a second. Datagram handlers only read the
+// atomic, so idle tracking costs no syscall-free clock reads on the hot path.
+func (r *Relay) clockLoop(ctx context.Context) {
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			r.nowNS.Store(time.Now().UnixNano())
+		}
+	}
 }
 
 func (r *Relay) serveTCP(ctx context.Context, ln net.Listener) error {
@@ -144,8 +208,32 @@ func (r *Relay) serveTCP(ctx context.Context, ln net.Listener) error {
 			}
 			return err
 		}
-		go r.handleTCP(ctx, c)
+		r.mu.Lock()
+		if r.closed.Load() {
+			r.mu.Unlock()
+			_ = c.Close()
+			return nil
+		}
+		if r.conns == nil {
+			r.conns = map[net.Conn]struct{}{}
+		}
+		r.conns[c] = struct{}{}
+		r.wg.Add(1)
+		r.mu.Unlock()
+		go func() {
+			defer r.wg.Done()
+			defer r.unregisterConn(c)
+			r.handleTCP(ctx, c)
+		}()
 	}
+}
+
+func (r *Relay) unregisterConn(c net.Conn) {
+	r.mu.Lock()
+	if r.conns != nil {
+		delete(r.conns, c)
+	}
+	r.mu.Unlock()
 }
 
 func (r *Relay) handleTCP(ctx context.Context, client net.Conn) {
@@ -186,6 +274,13 @@ func (r *Relay) handleTCP(ctx context.Context, client net.Conn) {
 }
 
 func (r *Relay) serveUDP(ctx context.Context) error {
+	if r.dnsSem == nil {
+		r.mu.Lock()
+		if r.dnsSem == nil {
+			r.dnsSem = make(chan struct{}, 32)
+		}
+		r.mu.Unlock()
+	}
 	for {
 		payload, src, dst, err := r.UDP.ReadPacket()
 		if err != nil {
@@ -195,26 +290,60 @@ func (r *Relay) serveUDP(ctx context.Context) error {
 			return err
 		}
 		if dst.Port() == 53 && r.DNS != nil {
-			if resp := r.DNS.HandleUDP(payload, src, dst); resp != nil {
-				_ = r.UDP.WriteBack(resp, src, dst)
+			dnsPayload := append([]byte(nil), payload...)
+			r.releasePacket(payload)
+			select {
+			case r.dnsSem <- struct{}{}:
+				go func() {
+					defer func() { <-r.dnsSem }()
+					if r.closed.Load() {
+						return
+					}
+					resp := r.DNS.HandleUDP(dnsPayload, src, dst)
+					if len(resp) > 0 {
+						_ = r.UDP.WriteBack(resp, src, dst)
+					}
+				}()
+			default:
+				if n := r.dnsDrops.Add(1); n == 1 || n%1000 == 0 {
+					r.logf("dns workers saturated: %d queries dropped, last for %s", n, dst)
+				}
 			}
 			continue
 		}
 		key := udpKey{src: src, dst: dst}
 		f := r.flow(key, src, dst)
 		if f == nil {
+			r.releasePacket(payload)
 			continue
 		}
-		f.lastSeen.Store(time.Now().UnixNano())
+		f.lastSeen.Store(r.nowNS.Load())
 		if err := f.pc.WriteTo(payload, f.target); err != nil {
 			r.logf("udp write %s: %v", dst, err)
 			r.drop(key, f)
 		}
+		r.releasePacket(payload)
 	}
+}
+
+// coarseNow returns the shared coarse timestamp, falling back to a real clock
+// read when Serve has not started the clock loop yet.
+func (r *Relay) coarseNow() int64 {
+	if v := r.nowNS.Load(); v > 0 {
+		return v
+	}
+	return time.Now().UnixNano()
 }
 
 func (r *Relay) flow(key udpKey, src, dst netip.AddrPort) *udpFlow {
 	r.mu.Lock()
+	if r.flows == nil {
+		r.flows = map[udpKey]*udpFlow{}
+	}
+	if r.closed.Load() {
+		r.mu.Unlock()
+		return nil
+	}
 	if f, ok := r.flows[key]; ok {
 		r.mu.Unlock()
 		return f
@@ -234,18 +363,37 @@ func (r *Relay) flow(key udpKey, src, dst netip.AddrPort) *udpFlow {
 		return nil
 	}
 	f := &udpFlow{pc: pc, src: src, dst: dst, target: target}
-	f.lastSeen.Store(time.Now().UnixNano())
+	f.lastSeen.Store(r.coarseNow())
+	ra, hasReplies := r.UDP.(replyAcquirer)
+	if hasReplies {
+		if _, err := ra.AcquireReply(dst); err != nil {
+			_ = pc.Close()
+			return nil
+		}
+		f.replyHeld = true
+	}
 
 	r.mu.Lock()
+	if r.closed.Load() {
+		r.mu.Unlock()
+		_ = pc.Close()
+		if hasReplies {
+			ra.ReleaseReply(dst)
+		}
+		return nil
+	}
 	if existing, ok := r.flows[key]; ok {
 		r.mu.Unlock()
-		pc.Close()
+		_ = pc.Close()
+		if hasReplies {
+			ra.ReleaseReply(dst)
+		}
 		return existing
 	}
 	r.flows[key] = f
+	r.wg.Add(1)
 	r.mu.Unlock()
 
-	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
 		for {
@@ -257,7 +405,7 @@ func (r *Relay) flow(key udpKey, src, dst netip.AddrPort) *udpFlow {
 				r.logf("udp reply to %s: %v", src, err)
 				return
 			}
-			f.lastSeen.Store(time.Now().UnixNano())
+			f.lastSeen.Store(r.coarseNow())
 		}
 	}()
 	return f
@@ -267,9 +415,9 @@ func (r *Relay) drop(key udpKey, f *udpFlow) {
 	r.mu.Lock()
 	if cur, ok := r.flows[key]; ok && cur == f {
 		delete(r.flows, key)
+		r.closeFlow(f)
 	}
 	r.mu.Unlock()
-	f.closeOnce.Do(func() { f.pc.Close() })
 }
 
 func (r *Relay) janitor(ctx context.Context) {

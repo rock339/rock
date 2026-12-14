@@ -58,6 +58,8 @@ type Options struct {
 	Groups func() []config.Group
 	// Connections returns the live connection table, when available.
 	Connections func() []map[string]any
+	// Stats returns datapath counters (0 when the datapath is unavailable).
+	Stats func() map[uint32]uint64
 }
 
 type Server struct {
@@ -369,6 +371,7 @@ func (s *Server) handleDatapath(w http.ResponseWriter, r *http.Request) {
 		"status":     s.opts.DatapathStatus(),
 		"revision":   s.revision(),
 		"generation": 0,
+		"stats":      s.datapathStats(),
 	})
 }
 

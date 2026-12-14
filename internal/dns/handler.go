@@ -36,7 +36,12 @@ type Handler struct {
 	upstreamMu sync.RWMutex
 	routingMu  sync.RWMutex
 	inflight   sync.Map
-	matcherMu  sync.RWMutex
+	// matcherMu guards Matcher. store and Reproject hold it for the whole
+	// bitmap-plus-projection step, so a reload can never leave a bitmap computed
+	// by the previous rule generation in the cache or the datapath: SetMatcher
+	// waits for in-flight queries, and those queries finish with the old matcher
+	// before the new one becomes visible.
+	matcherMu sync.RWMutex
 }
 
 // CurrentRouting returns the routing table under the reload lock.
@@ -322,12 +327,11 @@ func (h *Handler) resolveCtx(ctx context.Context, req *mdns.Msg, qname string, q
 
 func (h *Handler) store(qname string, qtype uint16, msg *mdns.Msg, ttl time.Duration) {
 	ips := answerIPs(msg)
-	var bitmap []uint32
 	h.matcherMu.RLock()
-	matcher := h.Matcher
-	h.matcherMu.RUnlock()
-	if matcher != nil {
-		bitmap = matcher.Bitmap(qname)
+	defer h.matcherMu.RUnlock()
+	var bitmap []uint32
+	if h.Matcher != nil {
+		bitmap = h.Matcher.Bitmap(qname)
 	}
 	h.Cache.Put(qname, qtype, msg, bitmap, ips, ttl, h.now())
 	if h.Projector != nil && len(bitmap) == 32 {
@@ -341,17 +345,26 @@ func (h *Handler) store(qname string, qtype uint16, msg *mdns.Msg, ttl time.Dura
 	}
 }
 
-// Reproject pushes the whole cache into the datapath; called after reload.
+// Reproject recomputes every cached bitmap with the current matcher and pushes
+// it into the datapath. It must not reuse the bitmap stored in the cache: that
+// bitmap was computed by the previous rule generation.
 func (h *Handler) Reproject() {
 	if h.Projector == nil || h.Cache == nil {
 		return
 	}
+	h.matcherMu.RLock()
+	defer h.matcherMu.RUnlock()
+	if h.Matcher == nil {
+		return
+	}
 	for _, e := range h.Cache.Snapshot() {
-		if len(e.Bitmap) != 32 {
+		bitmap := h.Matcher.Bitmap(e.Name)
+		if len(bitmap) != 32 {
 			continue
 		}
 		var arr [32]uint32
-		copy(arr[:], e.Bitmap)
+		copy(arr[:], bitmap)
+		h.Cache.SetBitmap(e.Name, e.QType, bitmap)
 		for _, ip := range e.IPs {
 			_ = h.Projector.UpdateDomainBitmap(ip, arr)
 		}

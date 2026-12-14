@@ -3,6 +3,7 @@ package auth
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPasswordHashRoundTrip(t *testing.T) {
@@ -27,6 +28,27 @@ func TestPasswordHashRoundTrip(t *testing.T) {
 	}
 	if VerifyPassword("$argon2i$v=19$m=1,t=1,p=1$aaaa$bbbb", "x") {
 		t.Fatal("argon2i accepted")
+	}
+}
+
+// TestVerifyPasswordRejectsOversizedInput guards the unauthenticated login
+// path: a multi-megabyte password must be refused before argon2id allocates
+// 64 MiB and burns CPU.
+func TestVerifyPasswordRejectsOversizedInput(t *testing.T) {
+	h, err := HashPassword("correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	huge := strings.Repeat("a", 4<<20)
+	start := time.Now()
+	if VerifyPassword(h, huge) {
+		t.Fatal("oversized password accepted")
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("oversized password was hashed (%s)", elapsed)
+	}
+	if err := ValidatePassword(huge); err == nil {
+		t.Fatal("oversized password passed validation")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -196,5 +197,35 @@ func TestLoginFailures(t *testing.T) {
 	f, _ = s.Failures(ctx, "admin", "10.0.0.1")
 	if f.Count != 0 || f.LockedUntil != 0 {
 		t.Fatalf("after clear = %+v", f)
+	}
+}
+
+// TestRecordFailureConcurrent runs the counter from many goroutines. The old
+// read-modify-write lost increments; the single upsert must not.
+func TestRecordFailureConcurrent(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	const workers = 8
+	const perWorker = 10
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				if _, err := s.RecordFailure(ctx, "admin", "10.0.0.9", 0, time.Minute); err != nil {
+					t.Errorf("RecordFailure: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	f, err := s.Failures(ctx, "admin", "10.0.0.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := workers * perWorker; f.Count != want {
+		t.Fatalf("count = %d, want %d", f.Count, want)
 	}
 }

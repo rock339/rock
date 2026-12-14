@@ -22,6 +22,11 @@ const (
 	argonThreads = 4
 	argonKeyLen  = 32
 	argonSaltLen = 16
+
+	// MaxPasswordLen bounds every password handed to argon2id. The login
+	// endpoint is unauthenticated, so an oversized body must be rejected before
+	// it costs 64 MiB of hashing.
+	MaxPasswordLen = 1024
 )
 
 var (
@@ -45,8 +50,13 @@ func HashPassword(password string) (string, error) {
 		base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
-// VerifyPassword reports whether password matches the encoded hash.
+// VerifyPassword reports whether password matches the encoded hash. Passwords
+// longer than MaxPasswordLen are rejected without hashing: verifying them can
+// never succeed and would otherwise burn CPU and 64 MiB per request.
 func VerifyPassword(encoded, password string) bool {
+	if len(password) > MaxPasswordLen {
+		return false
+	}
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
 		return false
@@ -78,8 +88,8 @@ func ValidatePassword(password string) error {
 	if len(password) < 8 {
 		return ErrWeakPassword
 	}
-	if len(password) > 1024 {
-		return errors.New("password must be at most 1024 bytes")
+	if len(password) > MaxPasswordLen {
+		return fmt.Errorf("password must be at most %d bytes", MaxPasswordLen)
 	}
 	for _, r := range password {
 		if r == '\x00' {

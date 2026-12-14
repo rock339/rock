@@ -58,7 +58,8 @@ enum stat_key {
 	STAT_CONN_REUSED = 5,
 	STAT_CONN_OVERFLOW = 6,
 	STAT_RULE_LOOP_ERROR = 7,
-	STAT_MAX = 8,
+	STAT_REDIRECT_OVERFLOW = 8,
+	STAT_MAX = 9,
 };
 
 struct rock_params {
@@ -197,7 +198,10 @@ struct {
 } rock_conn_state SEC(".maps");
 
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
+	/* LRU keeps the reply path alive under churn: when all entries are in use
+	 * the kernel evicts the least recently seen flow instead of failing every
+	 * new insert forever. The userspace janitor still sweeps idle entries. */
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__uint(max_entries, 65536);
 	__type(key, struct rock_redirect_key);
@@ -257,7 +261,7 @@ static __always_inline void bump(__u32 key)
 {
 	__u64 *v = bpf_map_lookup_elem(&rock_stats, &key);
 	if (v)
-		__sync_fetch_and_add(v, 1);
+		(*v)++; /* PERCPU_ARRAY: no cross-CPU atomic needed */
 }
 
 static __always_inline int lpm_match(struct route_ctx *ctx, __u32 lpm_index,
@@ -423,7 +427,8 @@ static __always_inline int redirect_to_rock0(struct __sk_buff *skb,
 	__builtin_memcpy(e.dmac, eth->h_dest, 6);
 	e.from_wan = (__u8)egress;
 	e.last_seen_ns = bpf_ktime_get_ns();
-	bpf_map_update_elem(&rock_redirect_track, &key, &e, BPF_ANY);
+	if (bpf_map_update_elem(&rock_redirect_track, &key, &e, BPF_ANY))
+		bump(STAT_REDIRECT_OVERFLOW);
 
 	__u8 mac[6];
 	for (int i = 0; i < 6; i++)
@@ -655,6 +660,8 @@ int rock_rock0_ingress(struct __sk_buff *skb)
 	struct rock_redirect_entry *e = bpf_map_lookup_elem(&rock_redirect_track, &key);
 	if (!e)
 		return TC_ACT_OK;
+	/* Keep a busy reply direction out of the userspace idle sweep. */
+	e->last_seen_ns = bpf_ktime_get_ns();
 	__u8 mac[12];
 	__builtin_memcpy(mac, e->smac, 6);
 	__builtin_memcpy(mac + 6, e->dmac, 6);

@@ -11,6 +11,40 @@ import (
 	"github.com/rockproxy/rock/internal/dns"
 )
 
+// subscriber owns one SSE channel. send and close share a mutex so a publish
+// that snapshotted the channel can never race with close(ch).
+type subscriber[T any] struct {
+	mu     sync.Mutex
+	ch     chan T
+	closed bool
+}
+
+func newSubscriber[T any](buffer int) *subscriber[T] {
+	return &subscriber[T]{ch: make(chan T, buffer)}
+}
+
+func (s *subscriber[T]) send(v T) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	select {
+	case s.ch <- v:
+	default:
+	}
+}
+
+func (s *subscriber[T]) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	close(s.ch)
+}
+
 // Event is one server-sent event.
 type Event struct {
 	ID   int64  `json:"id"`
@@ -24,43 +58,38 @@ type Event struct {
 type Bus struct {
 	mu   sync.Mutex
 	next int64
-	subs map[int64]chan Event
+	subs map[int64]*subscriber[Event]
 }
 
-func NewBus() *Bus { return &Bus{subs: map[int64]chan Event{}} }
+func NewBus() *Bus { return &Bus{subs: map[int64]*subscriber[Event]{}} }
 
 func (b *Bus) Publish(typ string, data any) Event {
 	b.mu.Lock()
 	b.next++
 	ev := Event{ID: b.next, Time: time.Now().Unix(), Type: typ, Data: data}
-	subs := make([]chan Event, 0, len(b.subs))
-	for _, ch := range b.subs {
-		subs = append(subs, ch)
+	subs := make([]*subscriber[Event], 0, len(b.subs))
+	for _, sub := range b.subs {
+		subs = append(subs, sub)
 	}
 	b.mu.Unlock()
-	for _, ch := range subs {
-		select {
-		case ch <- ev:
-		default:
-		}
+	for _, sub := range subs {
+		sub.send(ev)
 	}
 	return ev
 }
 
 func (b *Bus) Subscribe() (<-chan Event, func()) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	id := b.next + int64(len(b.subs)) + 1
-	for b.subs[id] != nil {
-		id++
-	}
-	ch := make(chan Event, 64)
-	b.subs[id] = ch
-	return ch, func() {
+	b.next++
+	id := b.next
+	sub := newSubscriber[Event](64)
+	b.subs[id] = sub
+	b.mu.Unlock()
+	return sub.ch, func() {
 		b.mu.Lock()
 		delete(b.subs, id)
-		close(ch)
 		b.mu.Unlock()
+		sub.close()
 	}
 }
 
@@ -76,7 +105,7 @@ type LogHub struct {
 	mu   sync.Mutex
 	max  int
 	ring []LogEntry
-	subs map[int64]chan LogEntry
+	subs map[int64]*subscriber[LogEntry]
 	next int64
 }
 
@@ -84,7 +113,7 @@ func NewLogHub(max int) *LogHub {
 	if max <= 0 {
 		max = 512
 	}
-	return &LogHub{max: max, subs: map[int64]chan LogEntry{}}
+	return &LogHub{max: max, subs: map[int64]*subscriber[LogEntry]{}}
 }
 
 func (l *LogHub) Add(level, msg string) {
@@ -98,16 +127,13 @@ func (l *LogHub) Add(level, msg string) {
 	if len(l.ring) > l.max {
 		l.ring = l.ring[len(l.ring)-l.max:]
 	}
-	subs := make([]chan LogEntry, 0, len(l.subs))
-	for _, ch := range l.subs {
-		subs = append(subs, ch)
+	subs := make([]*subscriber[LogEntry], 0, len(l.subs))
+	for _, sub := range l.subs {
+		subs = append(subs, sub)
 	}
 	l.mu.Unlock()
-	for _, ch := range subs {
-		select {
-		case ch <- entry:
-		default:
-		}
+	for _, sub := range subs {
+		sub.send(entry)
 	}
 }
 
@@ -143,18 +169,18 @@ func (l *LogHub) Recent(n int) []LogEntry {
 
 func (l *LogHub) Subscribe() ([]LogEntry, <-chan LogEntry, func()) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.next++
 	id := l.next
-	ch := make(chan LogEntry, 64)
-	l.subs[id] = ch
+	sub := newSubscriber[LogEntry](64)
+	l.subs[id] = sub
 	recent := make([]LogEntry, len(l.ring))
 	copy(recent, l.ring)
-	return recent, ch, func() {
+	l.mu.Unlock()
+	return recent, sub.ch, func() {
 		l.mu.Lock()
 		delete(l.subs, id)
-		close(ch)
 		l.mu.Unlock()
+		sub.close()
 	}
 }
 
@@ -163,7 +189,7 @@ type DNSLog struct {
 	mu   sync.Mutex
 	max  int
 	ring []dns.QueryEvent
-	subs map[int64]chan dns.QueryEvent
+	subs map[int64]*subscriber[dns.QueryEvent]
 	next int64
 }
 
@@ -171,7 +197,7 @@ func NewDNSLog(max int) *DNSLog {
 	if max <= 0 {
 		max = 4096
 	}
-	return &DNSLog{max: max, subs: map[int64]chan dns.QueryEvent{}}
+	return &DNSLog{max: max, subs: map[int64]*subscriber[dns.QueryEvent]{}}
 }
 
 func (l *DNSLog) Add(ev dns.QueryEvent) {
@@ -180,16 +206,13 @@ func (l *DNSLog) Add(ev dns.QueryEvent) {
 	if len(l.ring) > l.max {
 		l.ring = l.ring[len(l.ring)-l.max:]
 	}
-	subs := make([]chan dns.QueryEvent, 0, len(l.subs))
-	for _, ch := range l.subs {
-		subs = append(subs, ch)
+	subs := make([]*subscriber[dns.QueryEvent], 0, len(l.subs))
+	for _, sub := range l.subs {
+		subs = append(subs, sub)
 	}
 	l.mu.Unlock()
-	for _, ch := range subs {
-		select {
-		case ch <- ev:
-		default:
-		}
+	for _, sub := range subs {
+		sub.send(ev)
 	}
 }
 
@@ -206,16 +229,16 @@ func (l *DNSLog) Recent(n int) []dns.QueryEvent {
 
 func (l *DNSLog) Subscribe() (<-chan dns.QueryEvent, func()) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.next++
 	id := l.next
-	ch := make(chan dns.QueryEvent, 64)
-	l.subs[id] = ch
-	return ch, func() {
+	sub := newSubscriber[dns.QueryEvent](64)
+	l.subs[id] = sub
+	l.mu.Unlock()
+	return sub.ch, func() {
 		l.mu.Lock()
 		delete(l.subs, id)
-		close(ch)
 		l.mu.Unlock()
+		sub.close()
 	}
 }
 
@@ -252,7 +275,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
 			payload, _ := json.Marshal(ev)
 			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, payload)
 			flusher.Flush()
@@ -291,7 +317,10 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case entry := <-ch:
+		case entry, ok := <-ch:
+			if !ok {
+				return
+			}
 			if !levelAllowed(entry.Level, level) {
 				continue
 			}
@@ -335,7 +364,10 @@ func (s *Server) handleDNSLog(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
 			payload, _ := json.Marshal(ev)
 			fmt.Fprintf(w, "event: dns\ndata: %s\n\n", payload)
 			flusher.Flush()

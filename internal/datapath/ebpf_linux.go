@@ -340,28 +340,73 @@ func (b *EBPF) Stats(ctx context.Context) (map[uint32]uint64, error) {
 // SweepConnState deletes entries older than ttl. It is called by the daemon's
 // janitor and is a no-op when the map is absent.
 func (b *EBPF) SweepConnState(nowNS uint64, ttlNS uint64) (int, error) {
-	if b.conn == nil {
-		return 0, ErrUnavailable
-	}
-	var key ebpfabi.Tuple
-	var val ebpfabi.ConnState
-	it := b.conn.Iterate()
-	var expired []ebpfabi.Tuple
-	for it.Next(&key, &val) {
-		if val.LastSeenNS == 0 || nowNS > val.LastSeenNS+ttlNS {
-			expired = append(expired, key)
+	deleted := 0
+	if b.conn != nil {
+		var key ebpfabi.Tuple
+		var val ebpfabi.ConnState
+		it := b.conn.Iterate()
+		var expired []ebpfabi.Tuple
+		for it.Next(&key, &val) {
+			if val.LastSeenNS == 0 || nowNS > val.LastSeenNS+ttlNS {
+				expired = append(expired, key)
+			}
+		}
+		if err := it.Err(); err != nil {
+			return deleted, err
+		}
+		for _, k := range expired {
+			if err := b.conn.Delete(k); err == nil {
+				deleted++
+			}
 		}
 	}
-	if err := it.Err(); err != nil {
-		return 0, err
-	}
-	deleted := 0
-	for _, k := range expired {
-		if err := b.conn.Delete(k); err == nil {
-			deleted++
+	if b.redirect != nil {
+		var key ebpfabi.RedirectKey
+		var val ebpfabi.RedirectEntry
+		it := b.redirect.Iterate()
+		var expired []ebpfabi.RedirectKey
+		for it.Next(&key, &val) {
+			if val.LastSeenNS == 0 || nowNS > val.LastSeenNS+ttlNS {
+				expired = append(expired, key)
+			}
+		}
+		if err := it.Err(); err != nil {
+			return deleted, err
+		}
+		for _, k := range expired {
+			if err := b.redirect.Delete(k); err == nil {
+				deleted++
+			}
 		}
 	}
 	return deleted, nil
+}
+
+// ClearDomainSlot removes all cached domain bitmaps for a slot before it is
+// published. The inactive slot is otherwise reused with entries from an older
+// rule generation.
+func (b *EBPF) ClearDomainSlot(slot uint32) error {
+	if b.domainBits == nil {
+		return nil
+	}
+	var key ebpfabi.DomainKey
+	var val ebpfabi.DomainBitmap
+	it := b.domainBits.Iterate()
+	var keys []ebpfabi.DomainKey
+	for it.Next(&key, &val) {
+		if key.Slot == slot {
+			keys = append(keys, key)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if err := b.domainBits.Delete(k); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *EBPF) Close() error {

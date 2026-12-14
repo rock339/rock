@@ -18,6 +18,37 @@ import (
 	"github.com/rockproxy/rock/pkg/ebpfabi"
 )
 
+// statLabels maps rock_stats indexes to stable JSON field names. Unknown keys
+// fall back to stat_<n> so a newer object still reports its counters.
+var statLabels = map[uint32]string{
+	ebpfabi.StatParseError:       "parse_error",
+	ebpfabi.StatNoMatch:          "no_match",
+	ebpfabi.StatDirect:           "direct",
+	ebpfabi.StatBlock:            "block",
+	ebpfabi.StatProxyPassthrough: "proxy_passthrough",
+	ebpfabi.StatConnReused:       "conn_reused",
+	ebpfabi.StatConnOverflow:     "conn_overflow",
+	ebpfabi.StatRuleLoopError:    "rule_loop_error",
+	ebpfabi.StatRedirectOverflow: "redirect_overflow",
+}
+
+// datapathStats returns the per-key datapath counters. It never fails: an
+// unavailable datapath or a transient map read yields an empty object.
+func (s *Server) datapathStats() map[string]uint64 {
+	out := map[string]uint64{}
+	if s.opts.Stats == nil {
+		return out
+	}
+	for k, v := range s.opts.Stats() {
+		name, ok := statLabels[k]
+		if !ok {
+			name = "stat_" + strconv.FormatUint(uint64(k), 10)
+		}
+		out[name] = v
+	}
+	return out
+}
+
 // ---- config sources -------------------------------------------------------
 
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {

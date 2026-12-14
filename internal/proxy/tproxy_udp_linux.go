@@ -23,8 +23,18 @@ type TProxyUDPSource struct {
 	// listener inside rockns; nil falls back to the current namespace.
 	Listen  func(network, addr string) (*net.UDPConn, error)
 	mu      sync.Mutex
-	replies map[netip.AddrPort]*net.UDPConn
+	replies map[netip.AddrPort]*replySocket
 	closed  bool
+
+	// ReadPacket is called by a single relay loop. Return buffers to these
+	// pools after WriteTo/WriteBack so the 64 KiB datagram buffer is reused.
+	bufPool sync.Pool
+	oobPool sync.Pool
+}
+
+type replySocket struct {
+	conn *net.UDPConn
+	refs int
 }
 
 func NewTProxyUDPSource(conn *net.UDPConn) (*TProxyUDPSource, error) {
@@ -45,66 +55,108 @@ func NewTProxyUDPSource(conn *net.UDPConn) (*TProxyUDPSource, error) {
 	if setErr != nil {
 		return nil, fmt.Errorf("IP_RECVORIGDSTADDR: %w", setErr)
 	}
-	return &TProxyUDPSource{conn: conn, replies: map[netip.AddrPort]*net.UDPConn{}}, nil
+	s := &TProxyUDPSource{
+		conn:    conn,
+		replies: map[netip.AddrPort]*replySocket{},
+	}
+	s.bufPool.New = func() any { return make([]byte, 65535) }
+	s.oobPool.New = func() any { return make([]byte, 256) }
+	return s, nil
 }
 
 func (s *TProxyUDPSource) ReadPacket() ([]byte, netip.AddrPort, netip.AddrPort, error) {
-	buf := make([]byte, 65535)
-	oob := make([]byte, 256)
+	buf := s.bufPool.Get().([]byte)
+	oob := s.oobPool.Get().([]byte)
 	n, oobn, _, src, err := s.conn.ReadMsgUDP(buf, oob)
 	if err != nil {
+		s.bufPool.Put(buf)
+		s.oobPool.Put(oob)
 		return nil, netip.AddrPort{}, netip.AddrPort{}, err
 	}
 	srcAP, ok := addrPortOK(src)
 	if !ok {
+		s.bufPool.Put(buf)
+		s.oobPool.Put(oob)
 		return nil, netip.AddrPort{}, netip.AddrPort{}, fmt.Errorf("udp source %v", src)
 	}
 	dst, ok := parseOrigDst(oob[:oobn])
+	s.oobPool.Put(oob)
 	if !ok {
+		s.bufPool.Put(buf)
 		return nil, netip.AddrPort{}, netip.AddrPort{}, fmt.Errorf("udp packet has no IP_ORIGDSTADDR")
 	}
 	return buf[:n], srcAP, dst, nil
 }
 
+// ReleasePacket returns a payload from ReadPacket to the pool. It is safe to
+// call on payloads from other UDPSource implementations and is a no-op there.
+func (s *TProxyUDPSource) ReleasePacket(payload []byte) {
+	if payload == nil || cap(payload) < 65535 {
+		return
+	}
+	s.bufPool.Put(payload[:cap(payload)])
+}
+
 func (s *TProxyUDPSource) WriteBack(payload []byte, src, dst netip.AddrPort) error {
-	c, err := s.replyConn(dst)
+	c, err := s.AcquireReply(dst)
 	if err != nil {
 		return err
 	}
+	defer s.ReleaseReply(dst)
 	_, err = c.WriteToUDP(payload, net.UDPAddrFromAddrPort(src))
 	return err
 }
 
-func (s *TProxyUDPSource) replyConn(dst netip.AddrPort) (*net.UDPConn, error) {
+// AcquireReply adds a reference to the transparent reply socket for dst. A
+// relay flow holds one reference for its lifetime; WriteBack takes a short
+// reference so concurrent replies and flow expiry cannot close a socket in use.
+func (s *TProxyUDPSource) AcquireReply(dst netip.AddrPort) (*net.UDPConn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, net.ErrClosed
 	}
-	if c, ok := s.replies[dst]; ok {
-		return c, nil
-	}
-	network := "udp4"
-	if dst.Addr().Is6() {
-		network = "udp6"
-	}
-	var c *net.UDPConn
-	var err error
-	if s.Listen != nil {
-		c, err = s.Listen(network, dst.String())
-	} else {
-		var pc net.PacketConn
-		lc := net.ListenConfig{Control: transparentControl}
-		pc, err = lc.ListenPacket(context.Background(), network, dst.String())
-		if err == nil {
-			c = pc.(*net.UDPConn)
+	r := s.replies[dst]
+	if r == nil {
+		network := "udp4"
+		if dst.Addr().Is6() {
+			network = "udp6"
 		}
+		var c *net.UDPConn
+		var err error
+		if s.Listen != nil {
+			c, err = s.Listen(network, dst.String())
+		} else {
+			var pc net.PacketConn
+			lc := net.ListenConfig{Control: transparentControl}
+			pc, err = lc.ListenPacket(context.Background(), network, dst.String())
+			if err == nil {
+				c = pc.(*net.UDPConn)
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("transparent reply socket %s: %w", dst, err)
+		}
+		r = &replySocket{conn: c}
+		s.replies[dst] = r
 	}
-	if err != nil {
-		return nil, fmt.Errorf("transparent reply socket %s: %w", dst, err)
+	r.refs++
+	return r.conn, nil
+}
+
+// ReleaseReply drops one reference and closes the socket at zero.
+func (s *TProxyUDPSource) ReleaseReply(dst netip.AddrPort) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.replies[dst]
+	if r == nil {
+		return
 	}
-	s.replies[dst] = c
-	return c, nil
+	r.refs--
+	if r.refs <= 0 {
+		delete(s.replies, dst)
+		_ = r.conn.Close()
+	}
 }
 
 func (s *TProxyUDPSource) Close() error {
@@ -114,8 +166,9 @@ func (s *TProxyUDPSource) Close() error {
 		return nil
 	}
 	s.closed = true
-	for _, c := range s.replies {
-		_ = c.Close()
+	for dst, r := range s.replies {
+		_ = r.conn.Close()
+		delete(s.replies, dst)
 	}
 	return s.conn.Close()
 }

@@ -49,35 +49,47 @@ func copyForClient(msg *mdns.Msg, ttl func(uint32) uint32) *mdns.Msg {
 }
 
 // Get returns a fresh answer, or a stale answer within the optimistic window.
+// The message copy happens after the lock is released: cache entries are
+// immutable once stored, so the returned downstream copy costs nothing while
+// other goroutines wait.
 func (c *Cache) Get(name string, qtype uint16, now time.Time, optimistic time.Duration, staleReply uint32) (msg *mdns.Msg, stale bool, ok bool) {
+	key := cacheKey{name, qtype}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	e, found := c.m[cacheKey{name, qtype}]
 	if !found {
+		c.mu.Unlock()
 		return nil, false, false
 	}
-	if now.Before(e.expiry) {
+	var adjust func(uint32) uint32
+	switch {
+	case now.Before(e.expiry):
 		remain := uint32(e.expiry.Sub(now).Seconds())
-		return copyForClient(e.msg, func(orig uint32) uint32 {
+		adjust = func(orig uint32) uint32 {
 			if orig < remain {
 				return orig
 			}
 			return remain
-		}), false, true
-	}
-	if optimistic > 0 && now.Before(e.expiry.Add(optimistic)) {
-		return copyForClient(e.msg, func(orig uint32) uint32 {
+		}
+	case optimistic > 0 && now.Before(e.expiry.Add(optimistic)):
+		adjust = func(orig uint32) uint32 {
 			if orig < staleReply {
 				return orig
 			}
 			return staleReply
-		}), true, true
+		}
+		stale = true
+	default:
+		delete(c.m, key)
+		c.mu.Unlock()
+		return nil, false, false
 	}
-	delete(c.m, cacheKey{name, qtype})
-	return nil, false, false
+	src := e.msg
+	c.mu.Unlock()
+	return copyForClient(src, adjust), stale, true
 }
 
 func (c *Cache) Put(name string, qtype uint16, msg *mdns.Msg, bitmap []uint32, ips []netip.Addr, ttl time.Duration, now time.Time) {
+	stored := msg.Copy()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.m) >= c.max {
@@ -92,11 +104,21 @@ func (c *Cache) Put(name string, qtype uint16, msg *mdns.Msg, bitmap []uint32, i
 		delete(c.m, oldest)
 	}
 	c.m[cacheKey{name, qtype}] = &cacheEntry{
-		msg:    msg.Copy(),
+		msg:    stored,
 		stored: now,
 		expiry: now.Add(ttl),
 		bitmap: append([]uint32(nil), bitmap...),
 		ips:    append([]netip.Addr(nil), ips...),
+	}
+}
+
+// SetBitmap refreshes the bitmap of a cached entry after a rule reload so the
+// API never reports the previous generation.
+func (c *Cache) SetBitmap(name string, qtype uint16, bitmap []uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.m[cacheKey{name, qtype}]; ok {
+		e.bitmap = append([]uint32(nil), bitmap...)
 	}
 }
 

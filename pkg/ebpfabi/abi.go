@@ -90,6 +90,7 @@ const (
 	StatConnReused
 	StatConnOverflow
 	StatRuleLoopError
+	StatRedirectOverflow
 	StatMax
 )
 

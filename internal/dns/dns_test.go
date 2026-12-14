@@ -206,6 +206,83 @@ routing {
 	}
 }
 
+// TestReprojectRecomputesBitmaps proves that a matcher swap is followed by a
+// recomputation. Reusing the cached bitmap would keep bit 0 set for a name the
+// new rule set no longer matches.
+func TestReprojectRecomputesBitmaps(t *testing.T) {
+	addr, _, closeUp := startUpstream(t, "5.6.7.8")
+	defer closeUp()
+	build := func(rule string) (*domain.Matcher, *config.Config) {
+		src := `
+dns {
+  upstream { up: 'udp://` + addr + `' }
+  routing { request { fallback: up } }
+}
+outbound { socks: 'socks5://127.0.0.1:1080' }
+group { proxy { members: [socks]
+  policy: select } }
+routing {
+  ` + rule + `
+  fallback: direct
+}
+`
+		f, err := config.Parse("t.conf", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Decode([]*config.File{f})
+		if err != nil {
+			t.Fatal(err)
+		}
+		art, err := compiler.Compile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := domain.Build(art.Domains)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m, cfg
+	}
+
+	oldMatcher, cfg := build("domain(suffix: example.com) -> proxy")
+	proj := &recordingProjector{}
+	up, _ := NewUpstream("up", cfg.DNS.Upstreams["up"])
+	rt, _ := BuildRouting(cfg, map[string]bool{"up": true})
+	h := &Handler{Routing: rt, Cache: NewCache(8), Matcher: oldMatcher, Projector: proj, Upstreams: map[string]Upstream{"up": up}}
+
+	req := new(mdns.Msg)
+	req.SetQuestion("www.example.com.", mdns.TypeA)
+	wire, _ := req.Pack()
+	if out := h.Handle(wire, netip.MustParseAddrPort("10.0.0.2:1234"), netip.MustParseAddrPort("10.0.0.1:53"), false); out == nil {
+		t.Fatal("no response")
+	}
+	if len(proj.bitmaps) != 1 || proj.bitmaps[0][0]&1 == 0 {
+		t.Fatalf("initial bitmap = %+v, want bit 0", proj.bitmaps)
+	}
+
+	newMatcher, _ := build("domain(suffix: other.example) -> proxy")
+	want := newMatcher.Bitmap("www.example.com")
+	if len(want) != 32 || want[0]&1 != 0 {
+		t.Fatalf("new matcher bitmap = %032b, fixture must not match example.com", want)
+	}
+	h.SetMatcher(newMatcher)
+	h.Reproject()
+
+	if len(proj.bitmaps) != 2 {
+		t.Fatalf("projections = %d, want 2", len(proj.bitmaps))
+	}
+	var got [32]uint32
+	copy(got[:], want)
+	if proj.bitmaps[1] != got {
+		t.Errorf("reprojected bitmap = %032b, want %032b", proj.bitmaps[1], got)
+	}
+	entries := h.Cache.Entries()
+	if len(entries) != 1 || len(entries[0].Bitmap) != 32 || entries[0].Bitmap[0]&1 != 0 {
+		t.Errorf("cached bitmap not refreshed: %+v", entries)
+	}
+}
+
 func TestRejectResponse(t *testing.T) {
 	cfg := cfgFor("127.0.0.1:1", "")
 	rt, _ := BuildRouting(cfg, map[string]bool{"up": true})

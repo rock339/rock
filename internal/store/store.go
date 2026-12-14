@@ -463,24 +463,30 @@ func (s *Store) Failures(ctx context.Context, username, ip string) (FailureState
 }
 
 // RecordFailure increments the counter and locks the pair when it reaches max.
+// It is a single atomic upsert with RETURNING: two concurrent logins from the
+// same address can no longer lose an increment or clear each other's lock.
 func (s *Store) RecordFailure(ctx context.Context, username, ip string, max int, lock time.Duration) (FailureState, error) {
 	now := time.Now().Unix()
-	f, err := s.Failures(ctx, username, ip)
+	lockUntil := now + int64(lock/time.Second)
+	var f FailureState
+	err := s.db.QueryRowContext(ctx, `
+INSERT INTO login_failures (username, ip, count, first_at, last_at, locked_until)
+VALUES (?1, ?2,
+        CASE WHEN ?4 > 0 AND 1 >= ?4 THEN 0 ELSE 1 END,
+        ?3, ?3,
+        CASE WHEN ?4 > 0 AND 1 >= ?4 THEN ?5 ELSE 0 END)
+ON CONFLICT(username, ip) DO UPDATE SET
+  count = CASE WHEN ?4 > 0 AND login_failures.count + 1 >= ?4
+               THEN 0 ELSE login_failures.count + 1 END,
+  locked_until = CASE WHEN ?4 > 0 AND login_failures.count + 1 >= ?4
+                      THEN ?5 ELSE login_failures.locked_until END,
+  last_at = excluded.last_at
+RETURNING count, locked_until`,
+		username, ip, now, max, lockUntil).Scan(&f.Count, &f.LockedUntil)
 	if err != nil {
 		return FailureState{}, err
 	}
-	f.Count++
-	if max > 0 && f.Count >= max {
-		f.LockedUntil = now + int64(lock/time.Second)
-		f.Count = 0
-	}
-	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO login_failures (username, ip, count, first_at, last_at, locked_until)
-		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(username, ip) DO UPDATE SET
-		   count = excluded.count, last_at = excluded.last_at, locked_until = excluded.locked_until`,
-		username, ip, f.Count, now, now, f.LockedUntil)
-	return f, err
+	return f, nil
 }
 
 func (s *Store) ClearFailures(ctx context.Context, username, ip string) error {

@@ -295,9 +295,25 @@ paths:
   /api/v1/datapath:
     get:
       tags: [runtime]
-      summary: 数据面状态
+      summary: 数据面状态与计数器
       responses:
-        '200': { description: ok }
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+                  revision: { type: string }
+                  generation: { type: integer }
+                  stats:
+                    type: object
+                    description: >-
+                      rock_stats 每 CPU 计数器之和。已知键：parse_error、no_match、direct、
+                      block、proxy_passthrough、conn_reused、conn_overflow、
+                      rule_loop_error、redirect_overflow；未知键为 stat_<n>。
+                    additionalProperties: { type: integer, format: int64 }
   /api/v1/config:
     get:
       tags: [config]

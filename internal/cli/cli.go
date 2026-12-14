@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -417,6 +419,12 @@ func cmdDoctor(args []string) int {
 	return 0
 }
 
+type runtimeSnapshot struct {
+	cfg *config.Config
+	art *compiler.Artifact
+	rev string
+}
+
 func cmdRun(args []string, defaultConfig string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	path := fs.String("c", defaultConfig, "config file")
@@ -462,26 +470,40 @@ func cmdRun(args []string, defaultConfig string) int {
 		dsStatus = "disabled (api-only)"
 	)
 
-	// reload re-reads the config file plus persisted settings overrides.
-	reload := func() error {
+	// current is the single immutable snapshot the HTTP callbacks read.
+	// reload replaces it with one atomic Store after the datapath and DNS have
+	// been updated, so the API never observes a half-written cfg/art/rev.
+	var current atomic.Pointer[runtimeSnapshot]
+	current.Store(&runtimeSnapshot{cfg: cfg, art: art, rev: rev})
+
+	var reloadMu sync.Mutex
+
+	// reloadLocked re-reads the config file plus persisted settings overrides.
+	// Callers must hold reloadMu. It never assigns the startup locals: every
+	// reader outside this function either runs before Serve or reads current.
+	reloadLocked := func() error {
 		newCfg, newArt, err := loadAndCompileWithStore(ctx, st, *path)
 		if err != nil {
 			return err
 		}
-		if newCfg.API.Listen != cfg.API.Listen || newCfg.API.Secret != cfg.API.Secret {
+		cur := current.Load()
+		if cur == nil {
+			return fmt.Errorf("runtime snapshot is missing")
+		}
+		if newCfg.API.Listen != cur.cfg.API.Listen || newCfg.API.Secret != cur.cfg.API.Secret {
 			return fmt.Errorf("api.listen/api.secret changes require a restart")
 		}
-		if newCfg.API.UI != cfg.API.UI || newCfg.API.ConfigWrite != cfg.API.ConfigWrite ||
-			newCfg.API.AllowAnonymousLoopback != cfg.API.AllowAnonymousLoopback {
+		if newCfg.API.UI != cur.cfg.API.UI || newCfg.API.ConfigWrite != cur.cfg.API.ConfigWrite ||
+			newCfg.API.AllowAnonymousLoopback != cur.cfg.API.AllowAnonymousLoopback {
 			return fmt.Errorf("api.ui/api.config_write/api.allow_anonymous_loopback changes require a restart")
 		}
-		if newCfg.Global.TPROXYPort != cfg.Global.TPROXYPort {
+		if newCfg.Global.TPROXYPort != cur.cfg.Global.TPROXYPort {
 			return fmt.Errorf("global.tproxy_port changes require a restart")
 		}
-		if newCfg.DNS.Listen != cfg.DNS.Listen {
+		if newCfg.DNS.Listen != cur.cfg.DNS.Listen {
 			return fmt.Errorf("dns.listen changes require a restart")
 		}
-		if !topologyEqual(cfg, newCfg) {
+		if !topologyEqual(cur.cfg, newCfg) {
 			return fmt.Errorf("outbound or group changes require a restart (proxy.Router is built at startup)")
 		}
 		if dp != nil {
@@ -494,11 +516,17 @@ func cmdRun(args []string, defaultConfig string) int {
 				return err
 			}
 		}
-		cfg, art = newCfg, newArt
-		rev = configRevision(*path)
+		current.Store(&runtimeSnapshot{cfg: newCfg, art: newArt, rev: configRevision(*path)})
 		return nil
 	}
+	reload := func() error {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+		return reloadLocked()
+	}
 	writeConfig := func(content string) error {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
 		if err := validateConfigContent(content); err != nil {
 			return err
 		}
@@ -506,10 +534,10 @@ func cmdRun(args []string, defaultConfig string) int {
 		if err != nil {
 			return err
 		}
-		if err := reload(); err != nil {
+		if err := reloadLocked(); err != nil {
 			if backup != "" {
 				if rbErr := os.Rename(backup, *path); rbErr == nil {
-					_ = reload()
+					_ = reloadLocked()
 				}
 			}
 			return err
@@ -527,21 +555,33 @@ func cmdRun(args []string, defaultConfig string) int {
 		AllowAnonymousLoopback: cfg.API.AllowAnonymousLoopback,
 		Version:                Version,
 		ConfigRevision:         rev,
-		Revision:               func() string { return rev },
-		DatapathStatus:         func() string { return dsStatus },
-		Store:                  st,
-		ConfigWrite:            cfg.API.ConfigWrite,
-		UI:                     cfg.API.UI && !*noUI,
-		UIDir:                  *uiDir,
-		ConfigPath:             *path,
-		Artifact:               func() *compiler.Artifact { return art },
+		Revision: func() string {
+			if s := current.Load(); s != nil {
+				return s.rev
+			}
+			return ""
+		},
+		DatapathStatus: func() string { return dsStatus },
+		Store:          st,
+		ConfigWrite:    cfg.API.ConfigWrite,
+		UI:             cfg.API.UI && !*noUI,
+		UIDir:          *uiDir,
+		ConfigPath:     *path,
+		Artifact: func() *compiler.Artifact {
+			if s := current.Load(); s != nil {
+				return s.art
+			}
+			return nil
+		},
 		Runtime: func() map[string]any {
 			out := map[string]any{
-				"pid":        os.Getpid(),
-				"config":     *path,
-				"state_dir":  statePath,
-				"dns_listen": cfg.DNS.Listen,
-				"api_only":   *apiOnly,
+				"pid":       os.Getpid(),
+				"config":    *path,
+				"state_dir": statePath,
+				"api_only":  *apiOnly,
+			}
+			if s := current.Load(); s != nil {
+				out["dns_listen"] = s.cfg.DNS.Listen
 			}
 			if dp != nil {
 				out["generation"] = dp.Manager.Generation()
@@ -551,8 +591,28 @@ func cmdRun(args []string, defaultConfig string) int {
 		Reload:         reload,
 		ValidateConfig: validateConfigContent,
 		WriteConfig:    writeConfig,
-		DNSUpstreams:   func() map[string]string { return cfg.DNS.Upstreams },
-		Groups:         func() []config.Group { return cfg.Groups },
+		DNSUpstreams: func() map[string]string {
+			if s := current.Load(); s != nil {
+				return s.cfg.DNS.Upstreams
+			}
+			return nil
+		},
+		Groups: func() []config.Group {
+			if s := current.Load(); s != nil {
+				return s.cfg.Groups
+			}
+			return nil
+		},
+		Stats: func() map[uint32]uint64 {
+			if dp == nil {
+				return nil
+			}
+			m, err := dp.Backend.Stats(context.Background())
+			if err != nil {
+				return nil
+			}
+			return m
+		},
 	})
 	log.SetOutput(io.MultiWriter(os.Stderr, srv.Logs()))
 
@@ -616,11 +676,12 @@ func cmdRun(args []string, defaultConfig string) int {
 				fmt.Fprintf(os.Stderr, "reload rejected (old policy stays active): %v\n", err)
 				continue
 			}
+			cur := current.Load()
 			if dp != nil {
 				fmt.Printf("reload: generation %d, %d match sets, revision %s\n",
-					dp.Manager.Generation(), art.RuleCount(), art.Hash[:16])
+					dp.Manager.Generation(), cur.art.RuleCount(), cur.art.Hash[:16])
 			} else {
-				fmt.Printf("reload: %d match sets, revision %s\n", art.RuleCount(), art.Hash[:16])
+				fmt.Printf("reload: %d match sets, revision %s\n", cur.art.RuleCount(), cur.art.Hash[:16])
 			}
 		}
 	}

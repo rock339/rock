@@ -47,8 +47,8 @@ zig cc -target bpfel-linux -O2 -g -Wall -Werror \
 Committed object:
 
 ```
-sha256  56256bd36ea0ddc3bc07a699bf011d351dddc335fe646fe48b09d617fcf1e859
-size    100280 bytes
+sha256  e8e2391de0a06cd1ffdb9e8be8bc851b8632adf798713915fbc5e0be7856db55
+size    110152 bytes
 ```
 
 `go test ./internal/datapath -run TestEmbeddedObjectSpec` parses the object with
