@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/rockproxy/rock/internal/outbound"
+	"github.com/rockproxy/rock/pkg/ebpfabi"
 )
 
 type fixedResolver struct {
@@ -64,6 +66,54 @@ func TestRelayTCP(t *testing.T) {
 	}
 	if string(buf) != "relay" {
 		t.Fatalf("echo = %q", buf)
+	}
+}
+
+type recordingResolver struct {
+	protos chan uint8
+}
+
+func (r *recordingResolver) Resolve(_, _ netip.AddrPort, proto uint8) (outbound.Dialer, string, error) {
+	r.protos <- proto
+	return nil, "", errors.New("stop after recording the protocol")
+}
+
+func TestRelayPassesABIL4Protocol(t *testing.T) {
+	protos := make(chan uint8, 2)
+	resolver := &recordingResolver{protos: protos}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpRelay := &Relay{TCP: ln, Resolver: resolver}
+	go tcpRelay.Serve(ctx)
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+
+	src := netip.MustParseAddrPort("127.0.0.1:40000")
+	dst := netip.MustParseAddrPort("127.0.0.1:40001")
+	fake := newFakeUDP(src, dst)
+	udpRelay := &Relay{UDP: fake, Resolver: resolver}
+	go udpRelay.Serve(ctx)
+	fake.in <- []byte("x")
+
+	seen := map[uint8]int{}
+	for i := 0; i < 2; i++ {
+		select {
+		case got := <-protos:
+			seen[got]++
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout waiting for relay protocol calls")
+		}
+	}
+	if seen[ebpfabi.L4ProtoTCP] != 1 || seen[ebpfabi.L4ProtoUDP] != 1 || len(seen) != 2 {
+		t.Fatalf("protocol calls = %v, want one TCP and one UDP", seen)
 	}
 }
 

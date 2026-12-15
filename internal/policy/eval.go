@@ -27,6 +27,11 @@ type Result struct {
 	Mark         uint32
 	RuleIndex    int
 	SetIndex     int
+	// Unknown is set when evaluation reached a domain() selector that could
+	// still change the outcome but the DNS/IP bitmap is unavailable here.
+	// The forwarding path must fail closed instead of using this result.
+	Unknown bool
+	Reason  string
 }
 
 // Evaluate mirrors the kernel loop in internal/datapath/bpf/rock.c.
@@ -35,6 +40,17 @@ func Evaluate(a *compiler.Artifact, p Packet) Result {
 	for i := range a.Rules {
 		ms := a.Rules[i]
 		if !bad && !good {
+			if ms.Type == ebpfabi.MatchDomainSet {
+				// A preceding AND condition has already failed (bad) or the
+				// subrule already matched (good) in which case this branch is
+				// skipped; otherwise domain() decides and needs kernel state.
+				return Result{
+					Unknown:   true,
+					Reason:    "domain() requires the kernel DNS/IP bitmap decision",
+					RuleIndex: i,
+					SetIndex:  i,
+				}
+			}
 			if hit(a, ms, p) {
 				good = true
 			}

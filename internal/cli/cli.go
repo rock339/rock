@@ -303,6 +303,10 @@ func cmdTrace(args []string) int {
 		return 2
 	}
 	r := policy.EvaluateNamed(art, p)
+	if r.Unknown {
+		fmt.Printf("unknown: %s\n", r.Reason)
+		return 1
+	}
 	fmt.Println(r.String())
 	if !r.Matched {
 		return 1

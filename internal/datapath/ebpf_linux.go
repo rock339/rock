@@ -5,6 +5,7 @@ package datapath
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -255,6 +256,27 @@ func (b *EBPF) Detach(ctx context.Context) error {
 	}
 	b.links = nil
 	return first
+}
+
+// LookupDecision returns the policy the kernel cached for this flow. The
+// relay uses it instead of re-evaluating domain() without DNS context.
+func (b *EBPF) LookupDecision(client, dst netip.AddrPort, proto uint8) (uint8, uint32, bool, error) {
+	if b.conn == nil {
+		return 0, 0, false, ErrUnavailable
+	}
+	wireProto := ebpfabi.WireL4Proto(proto)
+	if wireProto == 0 {
+		return 0, 0, false, fmt.Errorf("unsupported policy protocol %d", proto)
+	}
+	key := ebpfabi.NewTuple(client, dst, wireProto)
+	var state ebpfabi.ConnState
+	if err := b.conn.Lookup(key, &state); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return 0, 0, false, nil
+		}
+		return 0, 0, false, err
+	}
+	return state.Outbound, state.Mark, true, nil
 }
 
 // UpdateDomainBitmap writes the domain bitmap for ip into the active slot.
