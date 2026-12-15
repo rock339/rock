@@ -161,6 +161,9 @@ func startDataplane(ctx context.Context, cfg *config.Config, art *compiler.Artif
 		return fail(err)
 	}
 	h.Router = router
+	if decisions, ok := b.(proxy.DecisionSource); ok {
+		router.SetDecisionSource(decisions)
+	}
 	checkerCtx, checkerCancel := context.WithCancel(ctx)
 	h.checkerCancel = checkerCancel
 	checker := &outbound.Checker{

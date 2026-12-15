@@ -108,6 +108,35 @@ routing {
 	}
 }
 
+func TestDomainAfterFalseANDConditionIsKnownMiss(t *testing.T) {
+	a := artifact(t, `
+routing {
+  sip(10.0.0.0/8) && domain(suffix: example.com) -> block
+  fallback: direct
+}
+`)
+	got := Evaluate(a, pkt("192.168.1.5", "1.1.1.1", 12345, 443, ebpfabi.L4ProtoTCP))
+	if got.Unknown {
+		t.Fatalf("a failed preceding AND condition makes domain irrelevant: %+v", got)
+	}
+	if !got.Matched || got.Outbound != ebpfabi.OutboundDirect {
+		t.Fatalf("got %+v, want fallback direct", got)
+	}
+}
+
+func TestDomainWithoutPacketContextIsUnknown(t *testing.T) {
+	a := artifact(t, `
+routing {
+  domain(suffix: example.com) -> block
+  fallback: direct
+}
+`)
+	got := Evaluate(a, pkt("192.168.1.5", "1.1.1.1", 12345, 443, ebpfabi.L4ProtoTCP))
+	if !got.Unknown || got.Reason == "" {
+		t.Fatalf("got %+v, want unknown domain evaluation", got)
+	}
+}
+
 func TestFallbackOnly(t *testing.T) {
 	a := artifact(t, "routing { fallback: block }\n")
 	got := EvaluateNamed(a, pkt("1.1.1.1", "2.2.2.2", 1, 2, ebpfabi.L4ProtoTCP))

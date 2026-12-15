@@ -14,13 +14,18 @@ import (
 	"github.com/rockproxy/rock/pkg/ebpfabi"
 )
 
-// Router turns a compiled policy plus the configured dialers into the
-// datapath's userspace resolver.
+// DecisionSource reads the authoritative decision made by the kernel for an
+// existing flow. found=false means no connection-state entry exists.
+type DecisionSource interface {
+	LookupDecision(client, dst netip.AddrPort, proto uint8) (outboundID uint8, mark uint32, found bool, err error)
+}
+
 type Router struct {
-	artifact atomic.Pointer[compiler.Artifact]
-	byID     map[uint8]outbound.Dialer
-	byName   map[string]outbound.Dialer
-	groups   map[string]*outbound.Group
+	artifact  atomic.Pointer[compiler.Artifact]
+	byID      map[uint8]outbound.Dialer
+	byName    map[string]outbound.Dialer
+	groups    map[string]*outbound.Group
+	decisions DecisionSource
 }
 
 // BuildRouter constructs dialers from the config. It performs no network I/O.
@@ -52,6 +57,9 @@ func BuildRouter(cfg *config.Config, art *compiler.Artifact, mark uint32) (*Rout
 			return nil, fmt.Errorf("outbound %q: %w", name, err)
 		}
 		r.byName[name] = d
+		if id, ok := art.Outbounds[name]; ok {
+			r.byID[id] = d
+		}
 	}
 	for _, g := range cfg.Groups {
 		var members []outbound.Dialer
@@ -79,34 +87,75 @@ func BuildRouter(cfg *config.Config, art *compiler.Artifact, mark uint32) (*Rout
 	return r, nil
 }
 
+// SetDecisionSource attaches the datapath connection table. It must be set
+// before serving flows in production.
+func (r *Router) SetDecisionSource(source DecisionSource) { r.decisions = source }
+
 func (r *Router) Resolve(client, dst netip.AddrPort, proto uint8) (outbound.Dialer, string, error) {
-	p := policy.Packet{
-		Sip:     client.Addr(),
-		Dip:     dst.Addr(),
-		Sport:   client.Port(),
-		Dport:   dst.Port(),
-		L4Proto: proto,
-		IPVer:   4,
+	proto = ebpfabi.NormalizeL4Proto(proto)
+	if proto == 0 {
+		return nil, "", fmt.Errorf("unsupported L4 protocol")
 	}
-	if dst.Addr().Is6() {
-		p.IPVer = 6
+	if !client.IsValid() || !dst.IsValid() {
+		return nil, "", fmt.Errorf("flow addresses must be valid")
 	}
 	a := r.artifact.Load()
 	if a == nil {
 		return nil, "", fmt.Errorf("router has no policy")
 	}
-	res := policy.Evaluate(a, p)
-	if !res.Matched {
-		return nil, "", fmt.Errorf("no routing rule matched %s -> %s", client, dst)
+
+	outboundID := uint8(0)
+	if r.decisions != nil {
+		id, _, found, err := r.decisions.LookupDecision(client, dst, proto)
+		if err != nil {
+			return nil, "", fmt.Errorf("lookup kernel routing decision: %w", err)
+		}
+		if found {
+			outboundID = id
+		} else {
+			res := r.evaluatePacket(a, client, dst, proto)
+			if res.Unknown {
+				return nil, "", fmt.Errorf("no kernel routing state for %s -> %s: %s", client, dst, res.Reason)
+			}
+			if !res.Matched {
+				return nil, "", fmt.Errorf("no routing rule matched %s -> %s", client, dst)
+			}
+			outboundID = res.Outbound
+		}
+	} else {
+		res := r.evaluatePacket(a, client, dst, proto)
+		if res.Unknown {
+			return nil, "", fmt.Errorf("cannot resolve %s -> %s: %s", client, dst, res.Reason)
+		}
+		if !res.Matched {
+			return nil, "", fmt.Errorf("no routing rule matched %s -> %s", client, dst)
+		}
+		outboundID = res.Outbound
 	}
-	if res.Outbound == ebpfabi.OutboundBlock {
+
+	if outboundID == ebpfabi.OutboundBlock {
 		return nil, "", fmt.Errorf("blocked by routing")
 	}
-	d, ok := r.byID[res.Outbound]
+	d, ok := r.byID[outboundID]
 	if !ok || d == nil {
-		return nil, "", fmt.Errorf("outbound id %d is not a dialer (direct flows stay in the kernel)", res.Outbound)
+		return nil, "", fmt.Errorf("outbound id %d is not a dialer (direct flows stay in the kernel)", outboundID)
 	}
 	return d, dst.String(), nil
+}
+
+func (r *Router) evaluatePacket(a *compiler.Artifact, client, dst netip.AddrPort, proto uint8) policy.Result {
+	p := policy.Packet{
+		Sip:     client.Addr().Unmap(),
+		Dip:     dst.Addr().Unmap(),
+		Sport:   client.Port(),
+		Dport:   dst.Port(),
+		L4Proto: proto,
+		IPVer:   ebpfabi.IPVersion4,
+	}
+	if dst.Addr().Unmap().Is6() {
+		p.IPVer = ebpfabi.IPVersion6
+	}
+	return policy.Evaluate(a, p)
 }
 
 // SetArtifact swaps the policy for new flows.

@@ -295,14 +295,23 @@ func (s *Server) handleTrace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res := policy.EvaluateNamed(s.opts.Artifact(), pkt)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"matched":     res.Matched,
-		"outbound":    res.OutboundName,
+	outboundName := res.OutboundName
+	if res.Unknown {
+		outboundName = "unknown"
+	}
+	resp := map[string]any{
+		"matched":     res.Matched && !res.Unknown,
+		"outbound":    outboundName,
 		"outbound_id": res.Outbound,
 		"mark":        res.Mark,
 		"rule_index":  res.RuleIndex,
 		"set_index":   res.SetIndex,
-	})
+		"unknown":     res.Unknown,
+	}
+	if res.Unknown {
+		resp["reason"] = res.Reason
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ---- connections / flows --------------------------------------------------
