@@ -280,12 +280,10 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 					map[string]any{"members": unknown})
 				return
 			}
-			switch g.Policy {
-			case "select", "fixed", "min", "min_moving_avg", "random":
-			default:
+			if !config.ValidGroupPolicy(g.Policy) {
 				writeError(w, http.StatusUnprocessableEntity, "validation_failed",
 					"group "+strconv.Quote(g.Name)+" has an unsupported policy",
-					map[string]any{"policy": g.Policy, "allowed": []string{"select", "fixed", "min", "min_moving_avg", "random"}})
+					map[string]any{"policy": g.Policy, "allowed": config.GroupPolicies})
 				return
 			}
 		}

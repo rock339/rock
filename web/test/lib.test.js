@@ -63,6 +63,7 @@ test('validateAuthSettings enforces documented bounds', () => {
 
 test('validateGroups rejects duplicates, bad policies and empty members', () => {
   assert.deepEqual(validateGroups([{ name: 'proxy', policy: 'min', members: ['a'] }]), []);
+  assert.deepEqual(validateGroups([{ name: 'proxy', policy: 'min_avg10', members: ['a'] }]), []);
   assert.equal(validateGroups([{ name: 'proxy', policy: 'min', members: ['a'] }, { name: 'proxy', policy: 'fixed', members: ['b'] }]).length, 1);
   assert.equal(validateGroups([{ name: 'proxy', policy: 'nope', members: ['a'] }]).length, 1);
   assert.equal(validateGroups([{ name: 'proxy', policy: 'min', members: [] }]).length, 1);

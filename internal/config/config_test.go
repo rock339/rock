@@ -72,6 +72,34 @@ api {
 	}
 }
 
+func TestGroupPolicyMinAvg10IsAccepted(t *testing.T) {
+	cfg, err := decode(t, `
+group { proxy { members: [direct]
+  policy: min_avg10 } }
+routing { fallback: direct }
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Groups) != 1 || cfg.Groups[0].Policy != "min_avg10" {
+		t.Fatalf("groups = %+v", cfg.Groups)
+	}
+}
+
+func TestGroupPolicyRejectsUnknownValue(t *testing.T) {
+	_, err := decode(t, `
+group { proxy { members: [direct]
+  policy: nope } }
+routing { fallback: direct }
+`)
+	if err == nil {
+		t.Fatal("expected an unsupported policy error")
+	}
+	if !strings.Contains(err.Error(), "min_avg10") {
+		t.Fatalf("error should list accepted policies: %v", err)
+	}
+}
+
 func TestUnknownKeyHasPosition(t *testing.T) {
 	_, err := decode(t, "global {\n  bogus_key: 1\n}\nrouting { fallback: direct }\n")
 	if err == nil {
