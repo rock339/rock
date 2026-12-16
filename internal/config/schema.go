@@ -359,6 +359,21 @@ func decodeAPI(b *Block, cfg *Config) error {
 	return nil
 }
 
+// GroupPolicies lists every outbound group policy accepted by
+// outbound.NewGroup. Keep this in sync with the group implementation, the API
+// settings validator, the OpenAPI schema and the web console.
+var GroupPolicies = []string{"select", "fixed", "min", "min_avg10", "min_moving_avg", "random"}
+
+// ValidGroupPolicy reports whether policy is supported.
+func ValidGroupPolicy(policy string) bool {
+	for _, p := range GroupPolicies {
+		if p == policy {
+			return true
+		}
+	}
+	return false
+}
+
 func validateShape(cfg *Config) error {
 	switch cfg.Global.DialMode {
 	case "ip", "domain", "domain+":
@@ -382,10 +397,9 @@ func validateShape(cfg *Config) error {
 		}
 	}
 	for _, g := range cfg.Groups {
-		switch g.Policy {
-		case "select", "fixed", "min", "min_moving_avg", "random":
-		default:
-			return fmt.Errorf("group %q: unsupported policy %q", g.Name, g.Policy)
+		if !ValidGroupPolicy(g.Policy) {
+			return fmt.Errorf("group %q: unsupported policy %q (accepted: %s)",
+				g.Name, g.Policy, strings.Join(GroupPolicies, ", "))
 		}
 	}
 	return nil

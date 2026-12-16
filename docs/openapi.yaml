@@ -669,7 +669,7 @@ components:
               members:
                 type: array
                 items: { type: string }
-              policy: { type: string, enum: [select, fixed, min, min_moving_avg, random] }
+              policy: { type: string, enum: [select, fixed, min, min_avg10, min_moving_avg, random] }
         restart_required:
           type: array
           items: { type: string }

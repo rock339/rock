@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rockproxy/rock/internal/outbound"
+	"github.com/rockproxy/rock/pkg/ebpfabi"
 )
 
 // Resolver maps a flow to an outbound and the dial target. In production the
@@ -159,7 +160,7 @@ func (r *Relay) handleTCP(ctx context.Context, client net.Conn) {
 		r.DNS.HandleTCP(ctx, client, src, dst)
 		return
 	}
-	d, target, err := r.Resolver.Resolve(src, dst, 6)
+	d, target, err := r.Resolver.Resolve(src, dst, ebpfabi.L4ProtoTCP)
 	if err != nil {
 		r.logf("tcp %s -> %s: %v", src, dst, err)
 		return
@@ -221,7 +222,7 @@ func (r *Relay) flow(key udpKey, src, dst netip.AddrPort) *udpFlow {
 	}
 	r.mu.Unlock()
 
-	d, target, err := r.Resolver.Resolve(src, dst, 17)
+	d, target, err := r.Resolver.Resolve(src, dst, ebpfabi.L4ProtoUDP)
 	if err != nil {
 		r.logf("udp %s -> %s: %v", src, dst, err)
 		return nil

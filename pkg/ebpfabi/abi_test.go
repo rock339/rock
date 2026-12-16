@@ -1,6 +1,9 @@
 package ebpfabi
 
 import (
+	"bytes"
+	"encoding/binary"
+	"net/netip"
 	"testing"
 	"unsafe"
 )
@@ -58,6 +61,65 @@ func TestLogicalClassification(t *testing.T) {
 	}
 	if (MatchSet{Outbound: OutboundDirect}).IsLogical() {
 		t.Fatal("direct must not be logical")
+	}
+}
+
+func TestNewTupleIPv4Layout(t *testing.T) {
+	sip := netip.MustParseAddrPort("192.0.2.10:12345")
+	dst := netip.MustParseAddrPort("198.51.100.20:443")
+	k := NewTuple(sip, dst, WireProtoTCP)
+	if k.Sip[12] != 192 || k.Sip[13] != 0 || k.Sip[14] != 2 || k.Sip[15] != 10 {
+		t.Fatalf("sip = %x", k.Sip)
+	}
+	if k.Dip[12] != 198 || k.Dip[13] != 51 || k.Dip[14] != 100 || k.Dip[15] != 20 {
+		t.Fatalf("dip = %x", k.Dip)
+	}
+	// The Go fields mirror the C __be16 values in host memory.
+	var sport, dport [2]byte
+	binary.NativeEndian.PutUint16(sport[:], k.Sport)
+	binary.NativeEndian.PutUint16(dport[:], k.Dport)
+	if !bytes.Equal(sport[:], []byte{0x30, 0x39}) {
+		t.Fatalf("sport bytes = %x", sport)
+	}
+	if !bytes.Equal(dport[:], []byte{0x01, 0xbb}) {
+		t.Fatalf("dport bytes = %x", dport)
+	}
+	if k.L4Proto != WireProtoTCP {
+		t.Fatalf("proto = %d", k.L4Proto)
+	}
+}
+
+func TestNewTupleUnmapsIPv4MappedAddress(t *testing.T) {
+	sip := netip.MustParseAddrPort("[::ffff:192.0.2.10]:12345")
+	dst := netip.MustParseAddrPort("[::ffff:198.51.100.20]:443")
+	k := NewTuple(sip, dst, WireProtoUDP)
+	if !bytes.Equal(k.Sip[:12], make([]byte, 12)) || !bytes.Equal(k.Dip[:12], make([]byte, 12)) {
+		t.Fatalf("mapped address was not normalized: sip=%x dip=%x", k.Sip, k.Dip)
+	}
+	if k.Sip[12] != 192 || k.Dip[12] != 198 {
+		t.Fatalf("mapped IPv4 tail = %x / %x", k.Sip[12:], k.Dip[12:])
+	}
+}
+
+func TestL4ProtoConversion(t *testing.T) {
+	cases := []struct {
+		in   uint8
+		want uint8
+		wire uint8
+	}{
+		{L4ProtoTCP, L4ProtoTCP, WireProtoTCP},
+		{WireProtoTCP, L4ProtoTCP, WireProtoTCP},
+		{L4ProtoUDP, L4ProtoUDP, WireProtoUDP},
+		{WireProtoUDP, L4ProtoUDP, WireProtoUDP},
+		{99, 0, 0},
+	}
+	for _, c := range cases {
+		if got := NormalizeL4Proto(c.in); got != c.want {
+			t.Errorf("Normalize(%d) = %d, want %d", c.in, got, c.want)
+		}
+		if got := WireL4Proto(c.in); got != c.wire {
+			t.Errorf("Wire(%d) = %d, want %d", c.in, got, c.wire)
+		}
 	}
 }
 

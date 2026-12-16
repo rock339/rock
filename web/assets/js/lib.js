@@ -55,7 +55,7 @@ export function truncate(text, max) {
   return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 }
 
-const POLICIES = ['select', 'fixed', 'min', 'min_moving_avg', 'random'];
+const POLICIES = ['select', 'fixed', 'min', 'min_avg10', 'min_moving_avg', 'random'];
 const NAME_RE = /^[a-zA-Z0-9_.-]{1,64}$/;
 const UPSTREAM_SCHEMES = ['udp', 'tcp', 'tcp+udp', 'udp+tcp', 'tls', 'https'];
 

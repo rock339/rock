@@ -5,6 +5,11 @@
 // release blocker, not a runtime warning.
 package ebpfabi
 
+import (
+	"encoding/binary"
+	"net/netip"
+)
+
 // Map names. Keep in sync with SEC(".maps") names in rock.c.
 const (
 	MapParams     = "rock_params"
@@ -68,11 +73,40 @@ const (
 	OutboundLogicalMask  uint8 = 0xFE
 )
 
-// L4 protocol bitmask values used in MatchL4Proto.
+// L4 protocol bitmask values used in MatchL4Proto. The wire values are the
+// IANA protocol numbers stored in the five-tuple; do not confuse the two.
 const (
 	L4ProtoTCP uint8 = 1
 	L4ProtoUDP uint8 = 2
+
+	WireProtoTCP uint8 = 6
+	WireProtoUDP uint8 = 17
 )
+
+// NormalizeL4Proto accepts either a policy bitmask or an IANA wire protocol
+// number and returns the policy representation.
+func NormalizeL4Proto(proto uint8) uint8 {
+	switch proto {
+	case L4ProtoTCP, WireProtoTCP:
+		return L4ProtoTCP
+	case L4ProtoUDP, WireProtoUDP:
+		return L4ProtoUDP
+	default:
+		return 0
+	}
+}
+
+// WireL4Proto converts a policy bitmask to its IANA wire protocol number.
+func WireL4Proto(proto uint8) uint8 {
+	switch NormalizeL4Proto(proto) {
+	case L4ProtoTCP:
+		return WireProtoTCP
+	case L4ProtoUDP:
+		return WireProtoUDP
+	default:
+		return 0
+	}
+}
 
 // IP version bitmask values used in MatchIPVersion.
 const (
@@ -112,8 +146,39 @@ type Tuple struct {
 	Dip     [16]byte
 	Sport   uint16 // network byte order
 	Dport   uint16 // network byte order
-	L4Proto uint8
+	L4Proto uint8  // IANA wire protocol number (6 or 17)
 	Pad     [3]byte
+}
+
+// NewTuple builds the canonical key used by rock_conn_state. IPv4 addresses
+// are stored in the final four bytes, matching the C datapath.
+func NewTuple(sip, dip netip.AddrPort, wireProto uint8) Tuple {
+	var key Tuple
+	putAddr := func(dst *[16]byte, addr netip.Addr) {
+		if !addr.IsValid() {
+			return
+		}
+		addr = addr.Unmap()
+		if addr.Is4() {
+			a4 := addr.As4()
+			copy(dst[12:], a4[:])
+			return
+		}
+		a16 := addr.As16()
+		copy(dst[:], a16[:])
+	}
+	putAddr(&key.Sip, sip.Addr())
+	putAddr(&key.Dip, dip.Addr())
+	// The C side stores __be16 in host memory; marshal the same bytes.
+	networkPort := func(port uint16) uint16 {
+		var wire [2]byte
+		binary.BigEndian.PutUint16(wire[:], port)
+		return binary.NativeEndian.Uint16(wire[:])
+	}
+	key.Sport = networkPort(sip.Port())
+	key.Dport = networkPort(dip.Port())
+	key.L4Proto = wireProto
+	return key
 }
 
 // ConnState is 32 bytes; see struct rock_conn_state.

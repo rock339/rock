@@ -341,6 +341,11 @@ func TestSettingsUpdate(t *testing.T) {
 		t.Fatalf("restart_required = %v", body)
 	}
 	if resp, body := e.authed(http.MethodPut, "/api/v1/settings", map[string]any{
+		"groups": []map[string]any{{"name": "proxy", "members": []string{"direct"}, "policy": "min_avg10"}},
+	}); resp.StatusCode != 200 {
+		t.Fatalf("min_avg10 groups = %d %v", resp.StatusCode, body)
+	}
+	if resp, body := e.authed(http.MethodPut, "/api/v1/settings", map[string]any{
 		"groups": []map[string]any{{"name": "proxy", "members": []string{"a"}, "policy": "nope"}},
 	}); resp.StatusCode != 422 {
 		t.Fatalf("bad policy = %d %v", resp.StatusCode, body)
