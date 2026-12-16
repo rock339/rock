@@ -631,7 +631,9 @@ func cmdRun(args []string, defaultConfig string) int {
 }
 
 type connSweeper interface {
-	SweepConnState(nowNS, ttlNS uint64) (int, error)
+	// SweepConnState removes flows idle for longer than ttlNS. The backend
+	// supplies its own monotonic clock because bpf_ktime_get_ns is not wall time.
+	SweepConnState(ttlNS uint64) (int, error)
 }
 
 func sweepLoop(b datapath.Backend) {
@@ -642,7 +644,7 @@ func sweepLoop(b datapath.Backend) {
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	for range tick.C {
-		_, _ = sw.SweepConnState(uint64(time.Now().UnixNano()), uint64(5*time.Minute))
+		_, _ = sw.SweepConnState(uint64(5 * time.Minute))
 	}
 }
 

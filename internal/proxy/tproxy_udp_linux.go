@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -21,10 +22,20 @@ type TProxyUDPSource struct {
 	conn *net.UDPConn
 	// Listen creates the transparent reply socket. Production sets it to a
 	// listener inside rockns; nil falls back to the current namespace.
-	Listen  func(network, addr string) (*net.UDPConn, error)
+	Listen func(network, addr string) (*net.UDPConn, error)
+
 	mu      sync.Mutex
-	replies map[netip.AddrPort]*net.UDPConn
+	replies map[netip.AddrPort]*udpReplyConn
 	closed  bool
+}
+
+// udpReplyConn is shared by all clients using the same original destination.
+// refs prevents the janitor from closing it while WriteBack is using it;
+// lastSeen is touched by both inbound packets and replies.
+type udpReplyConn struct {
+	conn     *net.UDPConn
+	lastSeen time.Time
+	refs     int
 }
 
 func NewTProxyUDPSource(conn *net.UDPConn) (*TProxyUDPSource, error) {
@@ -45,7 +56,7 @@ func NewTProxyUDPSource(conn *net.UDPConn) (*TProxyUDPSource, error) {
 	if setErr != nil {
 		return nil, fmt.Errorf("IP_RECVORIGDSTADDR: %w", setErr)
 	}
-	return &TProxyUDPSource{conn: conn, replies: map[netip.AddrPort]*net.UDPConn{}}, nil
+	return &TProxyUDPSource{conn: conn, replies: map[netip.AddrPort]*udpReplyConn{}}, nil
 }
 
 func (s *TProxyUDPSource) ReadPacket() ([]byte, netip.AddrPort, netip.AddrPort, error) {
@@ -63,26 +74,33 @@ func (s *TProxyUDPSource) ReadPacket() ([]byte, netip.AddrPort, netip.AddrPort, 
 	if !ok {
 		return nil, netip.AddrPort{}, netip.AddrPort{}, fmt.Errorf("udp packet has no IP_ORIGDSTADDR")
 	}
+	s.touchReply(dst)
 	return buf[:n], srcAP, dst, nil
 }
 
 func (s *TProxyUDPSource) WriteBack(payload []byte, src, dst netip.AddrPort) error {
-	c, err := s.replyConn(dst)
+	rc, err := s.acquireReply(dst)
 	if err != nil {
 		return err
 	}
-	_, err = c.WriteToUDP(payload, net.UDPAddrFromAddrPort(src))
-	return err
+	_, writeErr := rc.conn.WriteToUDP(payload, net.UDPAddrFromAddrPort(src))
+	s.releaseReply(rc)
+	return writeErr
 }
 
-func (s *TProxyUDPSource) replyConn(dst netip.AddrPort) (*net.UDPConn, error) {
+// acquireReply returns a shared transparent socket and marks it in use. The
+// caller must release it after WriteToUDP so the janitor never closes a socket
+// mid-write.
+func (s *TProxyUDPSource) acquireReply(dst netip.AddrPort) (*udpReplyConn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, net.ErrClosed
 	}
-	if c, ok := s.replies[dst]; ok {
-		return c, nil
+	if rc, ok := s.replies[dst]; ok {
+		rc.refs++
+		rc.lastSeen = time.Now()
+		return rc, nil
 	}
 	network := "udp4"
 	if dst.Addr().Is6() {
@@ -103,18 +121,63 @@ func (s *TProxyUDPSource) replyConn(dst netip.AddrPort) (*net.UDPConn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("transparent reply socket %s: %w", dst, err)
 	}
-	s.replies[dst] = c
-	return c, nil
+	rc := &udpReplyConn{conn: c, lastSeen: time.Now(), refs: 1}
+	s.replies[dst] = rc
+	return rc, nil
+}
+
+func (s *TProxyUDPSource) releaseReply(rc *udpReplyConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rc.refs > 0 {
+		rc.refs--
+	}
+	rc.lastSeen = time.Now()
+}
+
+func (s *TProxyUDPSource) touchReply(dst netip.AddrPort) {
+	s.mu.Lock()
+	if rc, ok := s.replies[dst]; ok {
+		rc.lastSeen = time.Now()
+	}
+	s.mu.Unlock()
+}
+
+// SweepIdleReplies closes reply sockets that have been idle for at least ttl.
+// Sockets with an active writer are retained regardless of lastSeen.
+func (s *TProxyUDPSource) SweepIdleReplies(now time.Time, ttl time.Duration) int {
+	if ttl <= 0 {
+		return 0
+	}
+	s.mu.Lock()
+	var dead []*net.UDPConn
+	for dst, rc := range s.replies {
+		if rc.refs == 0 && now.Sub(rc.lastSeen) >= ttl {
+			delete(s.replies, dst)
+			dead = append(dead, rc.conn)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range dead {
+		_ = c.Close()
+	}
+	return len(dead)
 }
 
 func (s *TProxyUDPSource) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
-	for _, c := range s.replies {
+	conns := make([]*net.UDPConn, 0, len(s.replies))
+	for dst, rc := range s.replies {
+		conns = append(conns, rc.conn)
+		delete(s.replies, dst)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
 		_ = c.Close()
 	}
 	return s.conn.Close()

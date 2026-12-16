@@ -285,25 +285,39 @@ func (r *Relay) janitor(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
-			deadline := now.Add(-r.idle()).UnixNano()
-			r.mu.Lock()
-			var dead []struct {
+			r.sweepIdleUDP(now)
+		}
+	}
+}
+
+// idleReplySweeper is implemented by the Linux tproxy UDP source, which caches
+// transparent reply sockets per original destination.
+type idleReplySweeper interface {
+	SweepIdleReplies(now time.Time, ttl time.Duration) int
+}
+
+func (r *Relay) sweepIdleUDP(now time.Time) {
+	idle := r.idle()
+	deadline := now.Add(-idle).UnixNano()
+	r.mu.Lock()
+	var dead []struct {
+		k udpKey
+		f *udpFlow
+	}
+	for k, f := range r.flows {
+		if f.lastSeen.Load() < deadline {
+			dead = append(dead, struct {
 				k udpKey
 				f *udpFlow
-			}
-			for k, f := range r.flows {
-				if f.lastSeen.Load() < deadline {
-					dead = append(dead, struct {
-						k udpKey
-						f *udpFlow
-					}{k, f})
-				}
-			}
-			r.mu.Unlock()
-			for _, d := range dead {
-				r.drop(d.k, d.f)
-			}
+			}{k, f})
 		}
+	}
+	r.mu.Unlock()
+	for _, d := range dead {
+		r.drop(d.k, d.f)
+	}
+	if sw, ok := r.UDP.(idleReplySweeper); ok {
+		sw.SweepIdleReplies(now, idle)
 	}
 }
 

@@ -359,18 +359,23 @@ func (b *EBPF) Stats(ctx context.Context) (map[uint32]uint64, error) {
 	return out, nil
 }
 
-// SweepConnState deletes entries older than ttl. It is called by the daemon's
-// janitor and is a no-op when the map is absent.
-func (b *EBPF) SweepConnState(nowNS uint64, ttlNS uint64) (int, error) {
+// SweepConnState deletes entries idle for longer than ttlNS. The current time
+// comes from CLOCK_MONOTONIC, matching bpf_ktime_get_ns; passing wall-clock
+// UnixNano here would make every entry look expired.
+func (b *EBPF) SweepConnState(ttlNS uint64) (int, error) {
 	if b.conn == nil {
 		return 0, ErrUnavailable
+	}
+	nowNS, err := monotonicNS()
+	if err != nil {
+		return 0, err
 	}
 	var key ebpfabi.Tuple
 	var val ebpfabi.ConnState
 	it := b.conn.Iterate()
 	var expired []ebpfabi.Tuple
 	for it.Next(&key, &val) {
-		if val.LastSeenNS == 0 || nowNS > val.LastSeenNS+ttlNS {
+		if connStateExpired(val.LastSeenNS, nowNS, ttlNS) {
 			expired = append(expired, key)
 		}
 	}
@@ -384,6 +389,29 @@ func (b *EBPF) SweepConnState(nowNS uint64, ttlNS uint64) (int, error) {
 		}
 	}
 	return deleted, nil
+}
+
+// monotonicNS returns CLOCK_MONOTONIC in nanoseconds, the same clock used by
+// bpf_ktime_get_ns.
+func monotonicNS() (uint64, error) {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return 0, fmt.Errorf("clock_gettime(CLOCK_MONOTONIC): %w", err)
+	}
+	return uint64(ts.Nano()), nil
+}
+
+// connStateExpired compares ages instead of adding ttl to lastSeen, which
+// could overflow. A timestamp at or after now is treated as live so a minor
+// clock read ordering difference cannot delete a fresh entry.
+func connStateExpired(lastSeenNS, nowNS, ttlNS uint64) bool {
+	if lastSeenNS == 0 {
+		return true
+	}
+	if nowNS <= lastSeenNS {
+		return false
+	}
+	return nowNS-lastSeenNS > ttlNS
 }
 
 func (b *EBPF) Close() error {
