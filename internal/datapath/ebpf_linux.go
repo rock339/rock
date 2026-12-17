@@ -133,12 +133,15 @@ func (b *EBPF) ProgramPolicy(ctx context.Context, slot uint32, a *compiler.Artif
 	for i, set := range a.LPM {
 		inner, err := newLPMMap(set, b.innerMax, b.innerFlags)
 		if err != nil {
-			return fmt.Errorf("build LPM %d: %w", i, err)
+			return fmt.Errorf("build LPM fact %d: %w", i, err)
 		}
-		idx := base + uint32(i)
+		// Facts are deduplicated, so the key is (slot, fact id): the inactive
+		// slot gets its own inner maps and a hot reload never disturbs the
+		// active generation.
+		idx := ebpfabi.LPMFactKey(slot, ebpfabi.FactID(i))
 		if err := b.lpm.Update(idx, inner, ebpf.UpdateAny); err != nil {
 			_ = inner.Close()
-			return fmt.Errorf("install LPM %d at %d: %w", i, idx, err)
+			return fmt.Errorf("install LPM fact %d at %d: %w", i, idx, err)
 		}
 		_ = inner.Close()
 	}

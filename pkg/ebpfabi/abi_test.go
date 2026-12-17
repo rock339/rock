@@ -134,3 +134,41 @@ func TestRedirectSizes(t *testing.T) {
 		t.Errorf("RedirectEntry size = %d, want 32", got)
 	}
 }
+
+func TestRouteCtxLayout(t *testing.T) {
+	if got := unsafe.Sizeof(RouteCtx{}); got != RouteCtxSize {
+		t.Fatalf("RouteCtx size = %d, want RouteCtxSize %d", got, RouteCtxSize)
+	}
+	ctx := RouteCtx{}
+	checks := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"RouteCtx.Result", unsafe.Offsetof(ctx.Result), 80},
+		{"RouteCtx.LPMHit", unsafe.Offsetof(ctx.LPMHit), 88},
+		{"RouteCtx.LPMMiss", unsafe.Offsetof(ctx.LPMMiss), 88 + FactBitsWords*4},
+		{"RouteCtx.DomainReady", unsafe.Offsetof(ctx.DomainReady), 88 + 2*FactBitsWords*4},
+		{"RouteCtx.DomainBits", unsafe.Offsetof(ctx.DomainBits), 88 + 2*FactBitsWords*4 + 4},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s offset = %d, want %d", c.name, c.got, c.want)
+		}
+	}
+}
+
+func TestFactIDEncoding(t *testing.T) {
+	var v [16]byte
+	PutFactID(&v, 260)
+	ms := MatchSet{Value: v}
+	if got := FactAt(ms); got != 260 {
+		t.Fatalf("fact = %d", got)
+	}
+	if got := LPMFactKey(1, 260); got != MaxFacts+260 {
+		t.Fatalf("lpm key = %d", got)
+	}
+	if MaxFacts > MaxMatchSets {
+		t.Fatalf("MaxFacts %d must not exceed MaxMatchSets %d", MaxFacts, MaxMatchSets)
+	}
+}

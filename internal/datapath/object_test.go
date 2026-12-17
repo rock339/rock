@@ -63,6 +63,11 @@ func TestEmbeddedObjectSpec(t *testing.T) {
 	if m := spec.Maps[ebpfabi.MapListenSock]; m != nil && m.ValueSize != 4 {
 		t.Errorf("rock_listen_sock value size = %d, want 4", m.ValueSize)
 	}
+	// route_ctx carries the per-packet fact caches (LPM hit/miss bitmaps and
+	// the domain bitmap); a size mismatch means rock.c and ebpfabi drifted.
+	if m := spec.Maps[ebpfabi.MapScratch]; m != nil && m.ValueSize != ebpfabi.RouteCtxSize {
+		t.Errorf("rock_scratch value size = %d, want RouteCtxSize %d", m.ValueSize, ebpfabi.RouteCtxSize)
+	}
 	if spec.Variables["PARAM"] == nil {
 		t.Error("PARAM variable missing; userspace cannot inject parameters")
 	}

@@ -166,6 +166,58 @@ func TestRuleBudget(t *testing.T) {
 	}
 }
 
+// TestLPMFactInterning proves identical prefix sets are compiled once and
+// shared by every rule that uses them.
+func TestLPMFactInterning(t *testing.T) {
+	a := mustCompile(t, `
+routing {
+  dip(geoip:private) && dport(80) -> direct
+  dip(geoip:private) && dport(443) -> direct
+  sip(geoip:private) && dport(80) -> direct
+  fallback: direct
+}
+`)
+	if len(a.LPM) != 1 {
+		t.Fatalf("LPM facts = %d, want 1 (same prefixes, both directions)", len(a.LPM))
+	}
+	if a.FactCount() != 1 {
+		t.Fatalf("fact count = %d, want 1", a.FactCount())
+	}
+	dip0 := ebpfabi.FactAt(a.Rules[0])
+	if got := ebpfabi.FactAt(a.Rules[2]); got != dip0 {
+		t.Fatalf("rules 0 and 2 must share the dip fact: %d vs %d", dip0, got)
+	}
+	if got := ebpfabi.FactAt(a.Rules[4]); got != dip0 {
+		t.Fatalf("the sip rule uses the same prefix set and must share the fact: %d vs %d", got, dip0)
+	}
+}
+
+// TestDomainFactInterning proves identical domain pattern sets share one
+// bitmap bit, which is what the kernel caches.
+func TestDomainFactInterning(t *testing.T) {
+	a := mustCompile(t, `
+routing {
+  domain(suffix: example.com) -> block
+  domain(suffix: example.com) -> direct
+  domain(suffix: other.test) -> block
+  fallback: direct
+}
+`)
+	if len(a.Domains) != 2 {
+		t.Fatalf("domain facts = %d, want 2", len(a.Domains))
+	}
+	if ebpfabi.FactAt(a.Rules[0]) != ebpfabi.FactAt(a.Rules[1]) {
+		t.Fatalf("identical domain sets must share a fact")
+	}
+	if ebpfabi.FactAt(a.Rules[0]) == ebpfabi.FactAt(a.Rules[2]) {
+		t.Fatalf("different domain sets must not share a fact")
+	}
+	// The bitmap bit and the fact id are the same number.
+	if int(ebpfabi.FactAt(a.Rules[2])) != a.Domains[1].RuleIndex {
+		t.Fatalf("bit %d != fact %d", a.Domains[1].RuleIndex, ebpfabi.FactAt(a.Rules[2]))
+	}
+}
+
 func TestGroupMemberValidation(t *testing.T) {
 	_, err := compileSrc(t, `
 group {

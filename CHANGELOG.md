@@ -7,6 +7,13 @@ All notable changes to rock are documented here. The project uses
 
 ### Added
 
+- Datapath: identical LPM and domain sets are interned at compile time and
+  addressed by a fact id (`pkg/ebpfabi.FactID`, `MatchSet.Value[0:4]`).
+  `struct route_ctx` caches LPM hits and misses per fact plus the domain
+  bitmap, so `evaluate()` performs at most one trie lookup and one bitmap
+  lookup per fact and packet. `rock compile` prints the fact counts.
+- Benchmark `BenchmarkEvaluateSharedLPM`: 200 rules sharing one LPM set drop
+  from ~9.2us to ~1.8us per evaluation in the userspace mirror of the loop.
 - DNS: `dns.upstream.<name>.via` sends DoT/DoH (`tcp://`, `tls://`, `https://`)
   through a configured outbound or group, and `dns.bootstrap` is the direct,
   IP-literal resolver used for proxied upstream host names. `rock validate`

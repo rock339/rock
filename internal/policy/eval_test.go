@@ -121,6 +121,40 @@ routing {
 	}
 }
 
+// TestSharedLPMFactEvaluation checks that sharing one fact between rules does
+// not change the decision.
+func TestSharedLPMFactEvaluation(t *testing.T) {
+	a := artifact(t, `
+routing {
+  dip(10.0.0.0/8) && dport(80) -> block
+  dip(10.0.0.0/8) && dport(443) -> block
+  fallback: direct
+}
+`)
+	if len(a.LPM) != 1 {
+		t.Fatalf("LPM facts = %d", len(a.LPM))
+	}
+	cases := []struct {
+		dport uint16
+		want  uint8
+	}{
+		{80, ebpfabi.OutboundBlock},
+		{443, ebpfabi.OutboundBlock},
+		{8080, ebpfabi.OutboundDirect},
+	}
+	for _, c := range cases {
+		got := Evaluate(a, pkt("192.168.1.5", "10.2.3.4", 40000, c.dport, ebpfabi.L4ProtoTCP))
+		if !got.Matched || got.Outbound != c.want {
+			t.Fatalf("dport %d: %+v, want outbound %d", c.dport, got, c.want)
+		}
+	}
+	// A source outside the fact must not match either rule.
+	got := Evaluate(a, pkt("192.168.1.5", "203.0.113.9", 40000, 80, ebpfabi.L4ProtoTCP))
+	if got.Outbound != ebpfabi.OutboundDirect {
+		t.Fatalf("outside fact: %+v", got)
+	}
+}
+
 func TestDomainWithBitmap(t *testing.T) {
 	a := artifact(t, `
 routing {
@@ -150,11 +184,12 @@ routing {
 	// the kernel for an index beyond the first word.
 	var far ebpfabi.DomainBitmap
 	idx = 37
+	var cache evalCache
 	far[idx/32] |= uint32(1) << (uint(idx) % 32)
-	if !domainHit(&far, 37) || domainHit(&far, 36) || domainHit(&far, 69) {
+	if !cache.domainHit(&far, 37) || cache.domainHit(&far, 36) || cache.domainHit(&far, 69) {
 		t.Fatalf("domainHit word addressing is wrong for index 37")
 	}
-	if domainHit(&empty, 1024) || domainHit(nil, 0) {
+	if cache.domainHit(&empty, ebpfabi.MaxFacts) || cache.domainHit(nil, 0) {
 		t.Fatalf("out-of-range or nil bitmap must not match")
 	}
 }

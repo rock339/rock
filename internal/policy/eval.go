@@ -42,6 +42,7 @@ type Result struct {
 // Evaluate mirrors the kernel loop in internal/datapath/bpf/rock.c.
 func Evaluate(a *compiler.Artifact, p Packet) Result {
 	good, bad := false, false
+	cache := evalCache{}
 	for i := range a.Rules {
 		ms := a.Rules[i]
 		if !bad && !good {
@@ -57,10 +58,10 @@ func Evaluate(a *compiler.Artifact, p Packet) Result {
 						SetIndex:  i,
 					}
 				}
-				if domainHit(p.DomainBits, i) {
+				if cache.domainHit(p.DomainBits, ebpfabi.FactAt(ms)) {
 					good = true
 				}
-			} else if hit(a, ms, p) {
+			} else if cache.hit(a, ms, p) {
 				good = true
 			}
 		}
@@ -96,21 +97,55 @@ func EvaluateNamed(a *compiler.Artifact, p Packet) Result {
 	return r
 }
 
-// domainHit mirrors MATCH_DOMAIN in rock.c: the bitmap bit index is the match
-// set index inside the active rule slot.
-func domainHit(bits *ebpfabi.DomainBitmap, index int) bool {
-	if bits == nil || index < 0 || index >= len(bits)*32 {
-		return false
-	}
-	return bits[index/32]&(uint32(1)<<(uint(index)%32)) != 0
+// evalCache memoizes fact results for one packet, mirroring the LPM hit/miss
+// and domain bitmap caches in struct route_ctx. Rules often share the same
+// interned LPM or domain fact, so each fact is evaluated once per packet.
+type evalCache struct {
+	lpmHit  [ebpfabi.FactBitsWords]uint32
+	lpmMiss [ebpfabi.FactBitsWords]uint32
 }
 
-func hit(a *compiler.Artifact, ms ebpfabi.MatchSet, p Packet) bool {
+func (c *evalCache) lpm(a *compiler.Artifact, id ebpfabi.FactID, addr netip.Addr) bool {
+	if id >= ebpfabi.MaxFacts {
+		return false
+	}
+	word, bit := id/32, uint32(1)<<(id%32)
+	if c.lpmHit[word]&bit != 0 {
+		return true
+	}
+	if c.lpmMiss[word]&bit != 0 {
+		return false
+	}
+	res := false
+	if int(id) < len(a.LPM) && addr.IsValid() {
+		for _, pfx := range a.LPM[id].Prefixes {
+			if pfx.Contains(addr) {
+				res = true
+				break
+			}
+		}
+	}
+	if res {
+		c.lpmHit[word] |= bit
+	} else {
+		c.lpmMiss[word] |= bit
+	}
+	return res
+}
+
+func (c *evalCache) domainHit(bits *ebpfabi.DomainBitmap, id ebpfabi.FactID) bool {
+	if bits == nil || id >= ebpfabi.MaxFacts {
+		return false
+	}
+	return bits[id/32]&(uint32(1)<<(id%32)) != 0
+}
+
+func (c *evalCache) hit(a *compiler.Artifact, ms ebpfabi.MatchSet, p Packet) bool {
 	switch ms.Type {
 	case ebpfabi.MatchIPSet:
-		return lpmHit(a, ms, p.Dip)
+		return c.lpm(a, ebpfabi.FactAt(ms), p.Dip)
 	case ebpfabi.MatchSourceIPSet:
-		return lpmHit(a, ms, p.Sip)
+		return c.lpm(a, ebpfabi.FactAt(ms), p.Sip)
 	case ebpfabi.MatchPort:
 		lo := binary.LittleEndian.Uint16(ms.Value[0:2])
 		hi := binary.LittleEndian.Uint16(ms.Value[2:4])
@@ -128,22 +163,6 @@ func hit(a *compiler.Artifact, ms ebpfabi.MatchSet, p Packet) bool {
 	default:
 		return false
 	}
-}
-
-func lpmHit(a *compiler.Artifact, ms ebpfabi.MatchSet, addr netip.Addr) bool {
-	idx := binary.LittleEndian.Uint32(ms.Value[0:4])
-	if int(idx) >= len(a.LPM) {
-		return false
-	}
-	if !addr.IsValid() {
-		return false
-	}
-	for _, pfx := range a.LPM[idx].Prefixes {
-		if pfx.Contains(addr) {
-			return true
-		}
-	}
-	return false
 }
 
 // String renders a result for CLI output.

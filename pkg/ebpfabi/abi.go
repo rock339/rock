@@ -253,6 +253,69 @@ const (
 	DefaultConnStates = 16384
 )
 
+// FactID addresses one interned fact: an LPM prefix set (Artifact.LPM) or a
+// domain pattern set (Artifact.Domains). Match sets that share a fact carry
+// the same id, so the datapath installs and evaluates each fact once per
+// packet. The id is stored little-endian in MatchSet.Value[0:4] for
+// MatchIPSet, MatchSourceIPSet and MatchDomainSet.
+type FactID uint32
+
+const (
+	// FactNone means "no fact" and is never stored in a compiled match set.
+	FactNone FactID = 0xFFFFFFFF
+	// MaxFacts caps interned facts per generation; it must stay <=
+	// MaxMatchSets because the datapath packs (slot, fact) into the
+	// rock_lpm key space.
+	MaxFacts = MaxMatchSets
+	// FactBitsWords is the number of 32-bit words in one route_ctx fact cache
+	// bitmap (hit and miss each use this many).
+	FactBitsWords = MaxFacts / 32
+)
+
+// PutFactID stores id in a match set value.
+func PutFactID(v *[16]byte, id FactID) {
+	binary.LittleEndian.PutUint32(v[0:4], uint32(id))
+}
+
+// FactAt reads the fact id stored in a match set value.
+func FactAt(ms MatchSet) FactID {
+	return FactID(binary.LittleEndian.Uint32(ms.Value[0:4]))
+}
+
+// LPMFactKey is the rock_lpm (ArrayOfMaps) key for a fact inside a slot. Slot
+// separation is kept so a hot reload writes the inactive slot without touching
+// the inner maps the active slot is using.
+func LPMFactKey(slot uint32, fact FactID) uint32 {
+	return slot*MaxFacts + uint32(fact)
+}
+
+// RouteCtx mirrors struct route_ctx (rock_scratch value) in rock.c. It exists
+// so tests can assert the per-CPU scratch size the object ships with; keep the
+// field order and types identical.
+type RouteCtx struct {
+	Sip         [4]uint32
+	Dip         [4]uint32
+	LPMKeySrc   [4]uint32
+	LPMKeyDst   [4]uint32
+	Sport       uint16
+	Dport       uint16
+	L4Proto     uint8
+	IPVer       uint8
+	State       uint8
+	Done        uint8
+	Count       uint32
+	Slot        uint32
+	Result      int64
+	LPMHit      [FactBitsWords]uint32
+	LPMMiss     [FactBitsWords]uint32
+	DomainReady uint8
+	Pad         [3]uint8
+	DomainBits  DomainBitmap
+}
+
+// RouteCtxSize is sizeof(struct route_ctx). RouteCtx must match it exactly.
+const RouteCtxSize = 480
+
 // IsLogical reports whether the outbound byte is a logical connector.
 func (m MatchSet) IsLogical() bool {
 	return m.Outbound&OutboundLogicalMask == OutboundLogicalMask

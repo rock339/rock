@@ -137,6 +137,7 @@ func cmdValidate(args []string) int {
 	}
 	fmt.Printf("ok: %d rules, %d match sets, %d LPM prefixes, %d LPM tries\n",
 		len(cfg.Routing.Rules), art.RuleCount(), art.PrefixCount(), len(art.LPM))
+	fmt.Printf("facts: %d LPM, %d domain (interned)\n", len(art.LPM), len(art.Domains))
 	fmt.Printf("outbounds: %s\n", outboundSummary(art))
 	fmt.Printf("dns upstreams: %s\n", config.DNSSummary(cfg))
 	fmt.Printf("revision: %s\n", art.Hash[:16])
@@ -193,6 +194,7 @@ func cmdCompile(args []string) int {
 	}
 	fmt.Printf("version %d  hash %s\n", art.Version, art.Hash)
 	fmt.Printf("outbounds: %s\n", outboundSummary(art))
+	fmt.Printf("facts: %d LPM, %d domain (interned)\n", len(art.LPM), len(art.Domains))
 	for i, r := range art.Rules {
 		fmt.Printf("%3d  %s\n", i, describeSet(art, r))
 	}

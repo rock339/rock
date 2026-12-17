@@ -22,6 +22,13 @@
 #define SLOT_COUNT 2
 #define ROCK_MAX_RULES (MAX_MATCH_SETS * SLOT_COUNT)
 
+/* Interned facts: one LPM trie or domain pattern set shared by every rule that
+ * uses it. Fact ids are < MAX_FACTS and are packed with the slot into the
+ * rock_lpm key so a reload writes the inactive slot without touching the maps
+ * the active slot is using. */
+#define MAX_FACTS 1024
+#define FACT_WORDS (MAX_FACTS / 32)
+
 #define OUTBOUND_DIRECT 0x00
 #define OUTBOUND_BLOCK 0x01
 #define OUTBOUND_LOGICAL_OR 0xFE
@@ -240,6 +247,13 @@ struct route_ctx {
 	__u32 count;
 	__u32 slot;
 	__s64 result;
+	/* Per-packet fact caches: LPM hits and misses are memorized per fact id,
+	 * and the domain bitmap for dip is fetched at most once. */
+	__u32 lpm_hit[FACT_WORDS];
+	__u32 lpm_miss[FACT_WORDS];
+	__u8 domain_ready;
+	__u8 pad[3];
+	struct rock_domain_bitmap domain_bits;
 };
 
 struct {
@@ -260,27 +274,64 @@ static __always_inline void bump(__u32 key)
 		__sync_fetch_and_add(v, 1);
 }
 
-static __always_inline int lpm_match(struct route_ctx *ctx, __u32 lpm_index,
+/* lpm_match evaluates one interned LPM fact and memoizes the answer for this
+ * packet. Rules that share a fact therefore cost one trie lookup instead of one
+ * per match set. */
+static __always_inline int lpm_match(struct route_ctx *ctx, __u32 fact,
 				     int source)
 {
-	if (lpm_index >= MAX_MATCH_SETS)
+	if (fact >= MAX_FACTS)
 		return 0;
-	__u32 idx = ctx->slot * MAX_MATCH_SETS + lpm_index;
-	void *inner = bpf_map_lookup_elem(&rock_lpm, &idx);
-	if (!inner)
+	__u32 word = fact >> 5;
+	if (word >= FACT_WORDS)
+		return 0;
+	__u32 bit = (__u32)1 << (fact & 31);
+	if (ctx->lpm_hit[word] & bit)
+		return 1;
+	if (ctx->lpm_miss[word] & bit)
 		return 0;
 
-	struct rock_lpm_key key = {};
-	key.prefixlen = 128;
-	if (source)
-		__builtin_memcpy(key.data, ctx->lpm_key_src, 16);
+	int hit = 0;
+	__u32 idx = ctx->slot * MAX_FACTS + fact;
+	void *inner = bpf_map_lookup_elem(&rock_lpm, &idx);
+	if (inner) {
+		struct rock_lpm_key key = {};
+		key.prefixlen = 128;
+		if (source)
+			__builtin_memcpy(key.data, ctx->lpm_key_src, 16);
+		else
+			__builtin_memcpy(key.data, ctx->lpm_key_dst, 16);
+		hit = bpf_map_lookup_elem(inner, &key) != NULL;
+	}
+	if (hit)
+		ctx->lpm_hit[word] |= bit;
 	else
-		__builtin_memcpy(key.data, ctx->lpm_key_dst, 16);
-	return bpf_map_lookup_elem(inner, &key) != NULL;
+		ctx->lpm_miss[word] |= bit;
+	return hit;
+}
+
+static __always_inline int domain_match(struct route_ctx *ctx, __u32 fact)
+{
+	if (!ctx->domain_ready) {
+		__builtin_memset(&ctx->domain_bits, 0, sizeof(ctx->domain_bits));
+		struct rock_domain_key dk = {};
+		dk.slot = ctx->slot;
+		__builtin_memcpy(dk.addr, ctx->dip, 16);
+		struct rock_domain_bitmap *bm =
+			bpf_map_lookup_elem(&rock_domain_bitmap, &dk);
+		if (bm)
+			__builtin_memcpy(&ctx->domain_bits, bm,
+					 sizeof(ctx->domain_bits));
+		ctx->domain_ready = 1;
+	}
+	__u32 word = fact >> 5;
+	if (word >= 32)
+		return 0;
+	return (ctx->domain_bits.bits[word] >> (fact & 31)) & 1;
 }
 
 static __always_inline int evaluate(struct route_ctx *ctx,
-				    struct rock_match_set *ms, __u32 index)
+				    struct rock_match_set *ms)
 {
 	switch (ms->type) {
 	case MATCH_IP_SET:
@@ -301,22 +352,12 @@ static __always_inline int evaluate(struct route_ctx *ctx,
 		return (ms->flags & ctx->l4proto) != 0;
 	case MATCH_IPVERSION:
 		return (ms->flags & ctx->ipver) != 0;
-	case MATCH_DOMAIN: {
-		struct rock_domain_key dk = {};
-		dk.slot = ctx->slot;
-		__builtin_memcpy(dk.addr, ctx->dip, 16);
-		struct rock_domain_bitmap *bm = bpf_map_lookup_elem(&rock_domain_bitmap, &dk);
-		if (!bm)
-			return 0;
-		__u32 word = index >> 5;
-		if (word >= 32)
-			return 0;
-		return (bm->bits[word] >> (index & 31)) & 1;
-	}
+	case MATCH_DOMAIN:
+		return domain_match(ctx, *(__u32 *)ms->value);
 	case MATCH_FALLBACK:
 		return 1;
 	default:
-		/* Domain/MAC/process/DSCP are P2/P3 features. */
+		/* MAC/process/DSCP are not implemented in v1. */
 		return 0;
 	}
 }
@@ -336,7 +377,7 @@ static long route_cb(__u32 index, void *data)
 		return 1;
 
 	if (!(ctx->state & (STATE_GOOD | STATE_BAD))) {
-		if (evaluate(ctx, ms, index))
+		if (evaluate(ctx, ms))
 			ctx->state |= STATE_GOOD;
 	}
 

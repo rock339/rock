@@ -435,17 +435,17 @@ rock/
 | `rock_rules` | ARRAY(2×N) | slot*N+i | `struct rock_match_set`(32B) | 2×1024 | 用户态 |
 | `rock_rules_meta` | ARRAY(2) | slot | u32 count | 2 | 用户态 |
 | `rock_active_slot` | ARRAY(1) | 0 | u32 slot | 1 | 用户态（发布点） |
-| `rock_lpm` | ARRAY_OF_MAPS | slot*N+i | LPM_TRIE | 2×1024 | 用户态 |
+| `rock_lpm` | ARRAY_OF_MAPS | `slot*MAX_FACTS + fact` | LPM_TRIE | 2×1024 | 用户态 |
 | `rock_domain_bitmap` | HASH(NO_PREALLOC) | `{slot, addr}` | `u8[128]` | 可配 | 用户态 |
 | `rock_stats` | PERCPU_ARRAY | enum | u64 | 16 | 内核 |
 | `rock_events` | RINGBUF | — | 事件 | 256 KB | 内核 |
 | `rock_outbound_state` | ARRAY | `outbound*6+domain*2+ipver` | `{alive, since}` | 1536 | 用户态 |
-| `rock_scratch_*` | PERCPU_ARRAY | 0 | 解析/路由上下文 | 1/CPU | 内核 |
+| `rock_scratch_*` | PERCPU_ARRAY | 0 | 解析/路由上下文（480B/CPU） | 1/CPU | 内核 |
 
 `struct rock_match_set`（32 字节）：
 
 ```
-u8  value[16];   // 端口范围 / l4proto 位 / ipversion 位 / pname / dscp / lpm index
+u8  value[16];   // 端口范围 / l4proto 位 / ipversion 位 / pname / dscp / fact id
 u8  not;
 u8  type;        // 与 pkg/ebpfabi 的 enum 严格一致
 u8  outbound;    // 0=direct 1=block 0xFC=must_rules 0xFD=control_plane 0xFE=or
@@ -453,6 +453,16 @@ u8  must;
 u32 mark;
 u32 reserved;    // 对齐 + 未来扩展
 ```
+
+#### fact 去重与 per-packet 缓存
+
+`dip()`/`sip()` 的 LPM 集合与 `domain()` 的 pattern 集合在编译期 intern（`internal/compiler` 的 `interner`）：内容相同的集合只保留一份，`Artifact.LPM`/`Artifact.Domains` 的下标就是 **fact id**，写进 `MatchSet.Value[0:4]`。`pkg/ebpfabi` 里对应 `FactID`、`MaxFacts=1024`、`FactAt`/`PutFactID`/`LPMFactKey`。
+
+- 语义等价：同一 fact 的规则必然同真同假，位图位与 fact id 相同；`rock compile` 会打印 `facts: N LPM, M domain`。
+- 内核侧：`route_ctx` 增加 `lpm_hit`/`lpm_miss` 各 32 个 u32（每位一个 fact）与 `domain_ready` + 128B 位图。`evaluate()` 先查缓存，命中/未命中都记位，所以同一 fact 每包最多一次 `rock_lpm` 查找；域名位图每包最多一次哈希查找。
+- 槽位隔离保留：`rock_lpm` 的 key 仍是 `slot*MAX_FACTS + fact`，热更新只写非活动 slot，不打扰活动代的子 map。
+- 代价：per-CPU scratch 从 88B 涨到 480B（48 核约 23KB，可忽略）；收益是规则数越多、集合复用越多，省下的内核 map 查找越多。用户态 `policy.Evaluate` 用同样的缓存，`BenchmarkEvaluateSharedLPM` 显示 200 条共用 LPM 的规则从 ~9.2µs/包降到 ~1.8µs/包（约 5 倍）。内核侧真实 pps 收益本机无法测（无特权），未计入。
+
 
 容量预算（这是 OpenWrt 能否跑起来的关键，必须可配）：
 
