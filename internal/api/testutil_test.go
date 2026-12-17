@@ -32,7 +32,7 @@ func newEnv(t *testing.T, mutate func(*Options)) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { st.Close() })
+	t.Cleanup(func() { _ = st.Close() })
 	opts := Options{
 		Listen:         "127.0.0.1:0",
 		Version:        "test",
@@ -108,7 +108,7 @@ func (e *testEnv) do(method, path string, body any, headers map[string]string) (
 	}
 	var out map[string]any
 	raw, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if len(raw) > 0 && resp.Header.Get("Content-Type") != "application/yaml; charset=utf-8" {
 		_ = json.Unmarshal(raw, &out)
 	}

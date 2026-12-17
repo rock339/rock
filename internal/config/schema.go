@@ -77,6 +77,10 @@ type API struct {
 	AllowAnonymousLoopback bool
 }
 
+// DefaultSoMark marks sockets rock creates for its own traffic (outbound
+// dialers and DNS upstreams) so the egress hook skips them.
+const DefaultSoMark uint32 = 0x8000000
+
 // Defaults returns the documented defaults.
 func Defaults() Config {
 	return Config{
@@ -86,6 +90,7 @@ func Defaults() Config {
 			LogLevel:        "info",
 			DialMode:        "domain",
 			SniffingTimeout: 30 * time.Millisecond,
+			SoMark:          DefaultSoMark,
 			ConnStateSize:   DefaultConnStates(),
 		},
 		DNS: DNS{
@@ -376,16 +381,19 @@ func ValidGroupPolicy(policy string) bool {
 
 func validateShape(cfg *Config) error {
 	switch cfg.Global.DialMode {
-	case "ip", "domain", "domain+":
+	case "domain":
 	default:
-		return fmt.Errorf("global.dial_mode: unsupported value %q", cfg.Global.DialMode)
+		return fmt.Errorf("global.dial_mode: %q is not supported in v1 (only domain)", cfg.Global.DialMode)
+	}
+	if cfg.Global.ConnStateSize != 0 && (cfg.Global.ConnStateSize < 1024 || cfg.Global.ConnStateSize > 1<<20) {
+		return fmt.Errorf("global.conn_state_size must be between 1024 and 1048576, got %d", cfg.Global.ConnStateSize)
 	}
 	switch cfg.DNS.Mode {
 	case "realip", "fakeip":
 	default:
 		return fmt.Errorf("dns.mode: unsupported value %q", cfg.DNS.Mode)
 	}
-	if cfg.DNS.Mode == "fakeip" {
+	if cfg.DNS.Mode == "fakeip" || cfg.DNS.FakeIP {
 		return fmt.Errorf("dns.mode=fakeip is not part of v1 (decision D2); use realip")
 	}
 	if cfg.API.Secret == "" && !isLoopbackListen(cfg.API.Listen) {

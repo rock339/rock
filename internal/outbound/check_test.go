@@ -30,7 +30,7 @@ func TestProbeTCP(t *testing.T) {
 func TestProbeTCPFailure(t *testing.T) {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := ln.Addr().String()
-	ln.Close()
+	_ = ln.Close()
 	c := &Checker{Timeout: 500 * time.Millisecond, TCPURLs: []string{"http://" + addr}}
 	if _, err := c.ProbeOnce(context.Background(), NewDirect(0)); err == nil {
 		t.Fatal("expected failure")
@@ -49,8 +49,8 @@ func startDNS(t *testing.T) (string, func()) {
 		m.Answer = append(m.Answer, rr)
 		_ = w.WriteMsg(m)
 	})}
-	go srv.ActivateAndServe()
-	return pc.LocalAddr().String(), func() { srv.Shutdown() }
+	go func() { _ = srv.ActivateAndServe() }()
+	return pc.LocalAddr().String(), func() { _ = srv.Shutdown() }
 }
 
 func TestProbeUDP(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/sagernet/sing-shadowsocks"
 	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
@@ -99,11 +100,13 @@ func (s *Shadowsocks) DialContext(ctx context.Context, network, addr string) (ne
 	if err != nil {
 		return nil, fmt.Errorf("ss dial %s: %w", s.server, err)
 	}
+	_ = conn.SetDeadline(handshakeDeadline(ctx))
 	wrapped, err := s.method.DialConn(conn, M.ParseSocksaddr(addr))
 	if err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, fmt.Errorf("ss handshake: %w", err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return wrapped, nil
 }
 
@@ -118,7 +121,8 @@ func (s *Shadowsocks) NewPacketConn(ctx context.Context) (PacketConn, error) {
 func (s *Shadowsocks) Close() error { return nil }
 
 type ssPacketConn struct {
-	pc N.NetPacketConn
+	pc   N.NetPacketConn
+	rbuf []byte
 }
 
 func (c *ssPacketConn) WriteTo(payload []byte, dst string) error {
@@ -139,8 +143,8 @@ func (c *ssPacketConn) ReadFrom() ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	out := append([]byte(nil), b.Bytes()...)
-	return out, src.String(), nil
+	c.rbuf = append(c.rbuf[:0], b.Bytes()...)
+	return c.rbuf, src.String(), nil
 }
 
 func (c *ssPacketConn) Close() error { return c.pc.Close() }

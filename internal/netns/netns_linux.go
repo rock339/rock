@@ -23,6 +23,12 @@ const (
 	DefaultPeerVeth = "rock0peer"
 	PolicyTable     = 2023
 	Mark            = 0x8000000
+
+	// Addresses on the host <-> rockns veth pair. They are only a next hop
+	// for reply traffic leaving rockns; no client-facing flow uses them.
+	hostVethAddr4 = "169.254.0.1/30"
+	peerVethAddr4 = "169.254.0.2/30"
+	linkGateway4  = "169.254.0.1"
 )
 
 type Runner func(name string, args ...string) error
@@ -33,6 +39,9 @@ type Setup struct {
 	HostVeth string
 	PeerVeth string
 	Port     uint16
+
+	// hostMACFn overrides the host-side veth MAC lookup in tests.
+	hostMACFn func() (net.HardwareAddr, error)
 }
 
 func New(run Runner, port uint16) *Setup {
@@ -49,6 +58,14 @@ func (s *Setup) Plan() [][]string {
 		{"ip", "link", "set", s.PeerVeth, "netns", ns},
 		{"ip", "netns", "exec", ns, "ip", "link", "set", "lo", "up"},
 		{"ip", "netns", "exec", ns, "ip", "link", "set", s.PeerVeth, "up"},
+		// Relay replies originate inside rockns (the tproxy sockets live
+		// there), so the namespace needs an address on the veth and a default
+		// route through the host side. The neighbour itself is pinned in Up()
+		// because ARP/NDP cannot resolve across rock0peer: its ingress hook
+		// drops every packet that was not redirected.
+		{"ip", "addr", "replace", hostVethAddr4, "dev", s.HostVeth},
+		{"ip", "netns", "exec", ns, "ip", "addr", "replace", peerVethAddr4, "dev", s.PeerVeth},
+		{"ip", "netns", "exec", ns, "ip", "route", "replace", "default", "via", linkGateway4, "dev", s.PeerVeth},
 		{"ip", "netns", "exec", ns, "sysctl", "-q", "-w", "net.ipv4.ip_forward=1"},
 		{"ip", "netns", "exec", ns, "ip", "rule", "add", "fwmark", fmt.Sprintf("0x%x/0x%x", Mark, Mark), "table", fmt.Sprint(PolicyTable)},
 		{"ip", "netns", "exec", ns, "ip", "route", "add", "local", "default", "dev", "lo", "table", fmt.Sprint(PolicyTable)},
@@ -73,7 +90,59 @@ func (s *Setup) Up() error {
 			return fmt.Errorf("%v: %w", cmd, err)
 		}
 	}
+	return s.addReplyNeighbors()
+}
+
+// addReplyNeighbors pins the host-side veth MAC in rockns. The peer ingress
+// hook on rock0peer drops unmarked ARP/NDP, so replies leaving the namespace
+// could not resolve the gateway on their own.
+func (s *Setup) addReplyNeighbors() error {
+	mac, err := s.hostMAC()
+	if err != nil {
+		return fmt.Errorf("netns: host veth MAC: %w", err)
+	}
+	ns := s.NS
+	cmd := []string{"ip", "netns", "exec", ns, "ip", "neigh", "replace", linkGateway4,
+		"lladdr", mac.String(), "dev", s.PeerVeth, "nud", "permanent"}
+	if err := s.Runner(cmd[0], cmd[1:]...); err != nil {
+		return fmt.Errorf("%v: %w", cmd, err)
+	}
+	// IPv6 is best effort, matching the rest of the namespace plan. The
+	// gateway is the rock0 link-local address derived from its MAC (EUI-64).
+	ll := linkLocalFromMAC(mac)
+	cmd6 := []string{"ip", "netns", "exec", ns, "ip", "-6", "route", "replace", "default",
+		"via", ll.String(), "dev", s.PeerVeth}
+	_ = s.Runner(cmd6[0], cmd6[1:]...)
+	cmd6Neigh := []string{"ip", "netns", "exec", ns, "ip", "-6", "neigh", "replace", ll.String(),
+		"lladdr", mac.String(), "dev", s.PeerVeth, "nud", "permanent"}
+	_ = s.Runner(cmd6Neigh[0], cmd6Neigh[1:]...)
 	return nil
+}
+
+func (s *Setup) hostMAC() (net.HardwareAddr, error) {
+	if s.hostMACFn != nil {
+		return s.hostMACFn()
+	}
+	ifi, err := net.InterfaceByName(s.HostVeth)
+	if err != nil {
+		return nil, fmt.Errorf("lookup %s: %w", s.HostVeth, err)
+	}
+	if len(ifi.HardwareAddr) != 6 {
+		return nil, fmt.Errorf("%s has no 6-byte MAC", s.HostVeth)
+	}
+	return ifi.HardwareAddr, nil
+}
+
+// linkLocalFromMAC derives the EUI-64 link-local IPv6 address of an Ethernet
+// interface, matching the kernel's default address generation mode.
+func linkLocalFromMAC(mac net.HardwareAddr) net.IP {
+	ip := make(net.IP, net.IPv6len)
+	ip[0], ip[1] = 0xfe, 0x80
+	ip[8] = mac[0] ^ 0x02
+	copy(ip[9:11], mac[1:3])
+	ip[11], ip[12] = 0xff, 0xfe
+	copy(ip[13:16], mac[3:6])
+	return ip
 }
 
 func isIPv6(cmd []string) bool {
@@ -100,12 +169,12 @@ func (s *Setup) With(fn func() error) error {
 	if err != nil {
 		return fmt.Errorf("open netns %s: %w", path, err)
 	}
-	defer unix.Close(nsFD)
+	defer func() { _ = unix.Close(nsFD) }()
 	hostFD, err := unix.Open("/proc/self/ns/net", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
-	defer unix.Close(hostFD)
+	defer func() { _ = unix.Close(hostFD) }()
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -213,13 +282,13 @@ func (l *Listeners) Close() {
 		return
 	}
 	if l.TCP4 != nil {
-		l.TCP4.Close()
+		_ = l.TCP4.Close()
 	}
 	if l.TCP6 != nil {
-		l.TCP6.Close()
+		_ = l.TCP6.Close()
 	}
 	if l.UDP != nil {
-		l.UDP.Close()
+		_ = l.UDP.Close()
 	}
 }
 

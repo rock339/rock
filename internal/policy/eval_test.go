@@ -121,6 +121,44 @@ routing {
 	}
 }
 
+func TestDomainWithBitmap(t *testing.T) {
+	a := artifact(t, `
+routing {
+  domain(suffix: example.com) -> block
+  fallback: direct
+}
+`)
+	idx := a.Domains[0].RuleIndex
+	p := pkt("192.168.1.5", "1.1.1.1", 12345, 443, ebpfabi.L4ProtoTCP)
+
+	var empty ebpfabi.DomainBitmap
+	p.DomainBits = &empty
+	got := Evaluate(a, p)
+	if got.Unknown || !got.Matched || got.Outbound != ebpfabi.OutboundDirect {
+		t.Fatalf("empty bitmap: got %+v, want fallback direct", got)
+	}
+
+	var bits ebpfabi.DomainBitmap
+	bits[idx/32] |= uint32(1) << (uint(idx) % 32)
+	p.DomainBits = &bits
+	got = Evaluate(a, p)
+	if got.Unknown || !got.Matched || got.Outbound != ebpfabi.OutboundBlock || got.SetIndex != idx {
+		t.Fatalf("set bitmap: got %+v, want block via set %d", got, idx)
+	}
+
+	// The wire format packs 1024 bits; make sure word/bit addressing matches
+	// the kernel for an index beyond the first word.
+	var far ebpfabi.DomainBitmap
+	idx = 37
+	far[idx/32] |= uint32(1) << (uint(idx) % 32)
+	if !domainHit(&far, 37) || domainHit(&far, 36) || domainHit(&far, 69) {
+		t.Fatalf("domainHit word addressing is wrong for index 37")
+	}
+	if domainHit(&empty, 1024) || domainHit(nil, 0) {
+		t.Fatalf("out-of-range or nil bitmap must not match")
+	}
+}
+
 func TestDomainAfterFalseANDConditionIsKnownMiss(t *testing.T) {
 	a := artifact(t, `
 routing {

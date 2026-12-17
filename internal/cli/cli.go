@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -25,6 +27,7 @@ import (
 
 	"github.com/rockproxy/rock/internal/dns"
 	"github.com/rockproxy/rock/internal/doctor"
+	"github.com/rockproxy/rock/internal/domain"
 	"github.com/rockproxy/rock/internal/outbound"
 	"github.com/rockproxy/rock/internal/policy"
 	"github.com/rockproxy/rock/pkg/ebpfabi"
@@ -38,7 +41,7 @@ const usage = `rock - transparent traffic splitter
 Usage:
   rock validate -c <file>          parse, compile and check a config
   rock compile  -c <file> [--json] print the compiled rule artifact
-  rock trace    -c <file> --sip <ip> --dip <ip> [--sport N] [--dport N] [--proto tcp|udp]
+  rock trace    -c <file> --sip <ip> --dip <ip> [--sport N] [--dport N] [--proto tcp|udp] [--domain name]
   rock dns query -c <file> --name <domain> [--type A] [--upstream name]
   rock doctor   [-c <file>] [--json] check kernel, BTF, capabilities and object
   rock run      -c <file> [--api-only] [--listen addr]
@@ -275,6 +278,7 @@ func cmdTrace(args []string) int {
 	sport := fs.Uint("sport", 0, "source port")
 	dport := fs.Uint("dport", 0, "destination port")
 	proto := fs.String("proto", "tcp", "tcp or udp")
+	domainName := fs.String("domain", "", "simulate a DNS answer for this qname when evaluating domain()")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -302,16 +306,47 @@ func cmdTrace(args []string) int {
 		fmt.Fprintln(os.Stderr, "trace: --proto must be tcp or udp")
 		return 2
 	}
+	// Without a simulated answer the datapath would have no bitmap entry for
+	// dip; evaluate against an empty bitmap instead of returning unknown.
+	var bits ebpfabi.DomainBitmap
+	if *domainName != "" {
+		matcher, err := domain.Build(art.Domains)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "trace:", err)
+			return 1
+		}
+		copy(bits[:], matcher.Bitmap(*domainName))
+	}
+	p.DomainBits = &bits
 	r := policy.EvaluateNamed(art, p)
 	if r.Unknown {
 		fmt.Printf("unknown: %s\n", r.Reason)
 		return 1
 	}
 	fmt.Println(r.String())
+	if len(art.Domains) > 0 {
+		if *domainName != "" {
+			fmt.Printf("domain bitmap for %q: %s\n", *domainName, formatDomainBits(bits))
+		} else {
+			fmt.Println("domain bitmap: empty (pass --domain <qname> to simulate a DNS answer)")
+		}
+	}
 	if !r.Matched {
 		return 1
 	}
 	return 0
+}
+
+func formatDomainBits(bits ebpfabi.DomainBitmap) string {
+	set := make([]string, 0)
+	for wi, word := range bits {
+		for b := 0; b < 32; b++ {
+			if word&(uint32(1)<<uint(b)) != 0 {
+				set = append(set, fmt.Sprintf("%d", wi*32+b))
+			}
+		}
+	}
+	return "[" + strings.Join(set, ",") + "]"
 }
 
 func cmdDNS(args []string) int {
@@ -364,7 +399,7 @@ func cmdDNS(args []string) int {
 		fmt.Fprintf(os.Stderr, "upstream %q is not defined (asis is only valid inside the relay)\n", pick)
 		return 1
 	}
-	up, err := dns.NewUpstream(pick, raw)
+	up, err := dns.NewUpstream(pick, raw, dns.WithMark(cfg.Global.SoMark))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -449,7 +484,7 @@ func cmdRun(args []string, defaultConfig string) int {
 		fmt.Fprintln(os.Stderr, "state:", err)
 		return 1
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	go sweepSessions(ctx, st)
 
 	cfg, art, err := loadAndCompileWithStore(ctx, st, *path)
@@ -459,6 +494,16 @@ func cmdRun(args []string, defaultConfig string) int {
 	}
 	rev := configRevision(*path)
 	logf := func(format string, args ...any) { log.Printf(format, args...) }
+	if !*apiOnly && cfg.Global.AutoConfigKernelParameter {
+		if err := applyKernelParameters(); err != nil {
+			logf("auto_config_kernel_parameter: %v (continuing)", err)
+		}
+	}
+	if !*apiOnly && cfg.Global.DisableTHP {
+		if err := disableTHP(); err != nil {
+			logf("disable_thp: %v (continuing)", err)
+		}
+	}
 
 	var (
 		dp       *dpHandle
@@ -482,8 +527,20 @@ func cmdRun(args []string, defaultConfig string) int {
 		if newCfg.Global.TPROXYPort != cfg.Global.TPROXYPort {
 			return fmt.Errorf("global.tproxy_port changes require a restart")
 		}
+		if !slices.Equal(newCfg.Global.LANInterfaces, cfg.Global.LANInterfaces) ||
+			!slices.Equal(newCfg.Global.WANInterfaces, cfg.Global.WANInterfaces) ||
+			newCfg.Global.SoMark != cfg.Global.SoMark ||
+			newCfg.Global.ConnStateSize != cfg.Global.ConnStateSize ||
+			newCfg.Global.AutoConfigKernelParameter != cfg.Global.AutoConfigKernelParameter ||
+			newCfg.Global.DisableTHP != cfg.Global.DisableTHP {
+			return fmt.Errorf("global interface/so_mark/conn_state_size/kernel option changes require a restart")
+		}
 		if newCfg.DNS.Listen != cfg.DNS.Listen {
 			return fmt.Errorf("dns.listen changes require a restart")
+		}
+		if newCfg.DNS.Optimistic != cfg.DNS.Optimistic || newCfg.DNS.OptimisticTTL != cfg.DNS.OptimisticTTL ||
+			newCfg.DNS.StaleReplyTTL != cfg.DNS.StaleReplyTTL || newCfg.DNS.MaxSize != cfg.DNS.MaxSize {
+			return fmt.Errorf("dns cache settings changes require a restart")
 		}
 		if !topologyEqual(cfg, newCfg) {
 			return fmt.Errorf("outbound or group changes require a restart (proxy.Router is built at startup)")
@@ -591,7 +648,7 @@ func cmdRun(args []string, defaultConfig string) int {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
-		defer dnsSrv.Close()
+		defer func() { _ = dnsSrv.Close() }()
 		fmt.Printf("dns.listen: %s (udp+tcp)\n", dnsSrv.Addr())
 	}
 	srv.SetDNS(dh)
@@ -607,7 +664,10 @@ func cmdRun(args []string, defaultConfig string) int {
 	for {
 		select {
 		case <-ctx.Done():
-			<-serveErr
+			if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+				fmt.Fprintln(os.Stderr, "serve:", err)
+				return 1
+			}
 			return 0
 		case err := <-serveErr:
 			if err != nil && !errors.Is(err, context.Canceled) {

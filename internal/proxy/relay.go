@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/rockproxy/rock/internal/outbound"
@@ -53,6 +54,7 @@ type Relay struct {
 
 	mu     sync.Mutex
 	flows  map[udpKey]*udpFlow
+	conns  map[net.Conn]struct{}
 	closed atomic.Bool
 	wg     sync.WaitGroup
 }
@@ -120,37 +122,91 @@ func (r *Relay) Close() {
 		return
 	}
 	if r.TCP != nil {
-		r.TCP.Close()
+		_ = r.TCP.Close()
 	}
 	if r.TCP6 != nil {
-		r.TCP6.Close()
+		_ = r.TCP6.Close()
 	}
 	if r.UDP != nil {
-		r.UDP.Close()
+		_ = r.UDP.Close()
 	}
 	r.mu.Lock()
+	conns := make([]net.Conn, 0, len(r.conns))
+	for c := range r.conns {
+		conns = append(conns, c)
+		delete(r.conns, c)
+	}
 	for k, f := range r.flows {
-		f.closeOnce.Do(func() { f.pc.Close() })
+		f.closeOnce.Do(func() { _ = f.pc.Close() })
 		delete(r.flows, k)
 	}
+	r.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (r *Relay) trackConn(c net.Conn) {
+	r.mu.Lock()
+	if r.conns == nil {
+		r.conns = map[net.Conn]struct{}{}
+	}
+	r.conns[c] = struct{}{}
+	r.mu.Unlock()
+}
+
+func (r *Relay) untrackConn(c net.Conn) {
+	r.mu.Lock()
+	delete(r.conns, c)
 	r.mu.Unlock()
 }
 
 func (r *Relay) serveTCP(ctx context.Context, ln net.Listener) error {
+	backoff := 5 * time.Millisecond
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			if r.closed.Load() || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() || errors.Is(err, syscall.EMFILE) ||
+				errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ECONNABORTED) {
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(backoff):
+				}
+				if backoff < time.Second {
+					backoff *= 2
+					if backoff > time.Second {
+						backoff = time.Second
+					}
+				}
+				continue
+			}
 			return err
 		}
+		backoff = 5 * time.Millisecond
 		go r.handleTCP(ctx, c)
 	}
 }
 
+// enableKeepAlive reaps dead peers without closing healthy idle connections.
+func enableKeepAlive(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
+}
+
 func (r *Relay) handleTCP(ctx context.Context, client net.Conn) {
-	defer client.Close()
+	r.trackConn(client)
+	enableKeepAlive(client)
+	defer func() {
+		r.untrackConn(client)
+		_ = client.Close()
+	}()
 	src := addrPort(client.RemoteAddr())
 	dst := addrPort(client.LocalAddr())
 	if r.Dst != nil {
@@ -170,20 +226,48 @@ func (r *Relay) handleTCP(ctx context.Context, client net.Conn) {
 		r.logf("tcp dial %s via %s: %v", target, d.Name(), err)
 		return
 	}
-	defer up.Close()
-	var once sync.Once
-	closeBoth := func() {
-		once.Do(func() {
-			client.Close()
-			up.Close()
-		})
+	r.trackConn(up)
+	enableKeepAlive(up)
+	defer func() {
+		r.untrackConn(up)
+		_ = up.Close()
+	}()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	first := make(chan struct{}, 2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(up, client)
+		closeWrite(up)
+		first <- struct{}{}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(client, up)
+		closeWrite(client)
+		first <- struct{}{}
+	}()
+	select {
+	case <-first:
+		// Half-close: let the opposite direction drain a pending response, but
+		// bound how long a peer can hold the connection open after its FIN.
+		select {
+		case <-first:
+		case <-time.After(30 * time.Second):
+		case <-ctx.Done():
+		}
+	case <-ctx.Done():
 	}
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(up, client); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(client, up); done <- struct{}{} }()
-	<-done
-	closeBoth()
-	<-done
+	_ = client.Close()
+	_ = up.Close()
+	wg.Wait()
+}
+
+// closeWrite propagates a TCP half-close when the connection supports it.
+func closeWrite(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
 }
 
 func (r *Relay) serveUDP(ctx context.Context) error {
@@ -196,9 +280,15 @@ func (r *Relay) serveUDP(ctx context.Context) error {
 			return err
 		}
 		if dst.Port() == 53 && r.DNS != nil {
-			if resp := r.DNS.HandleUDP(payload, src, dst); resp != nil {
-				_ = r.UDP.WriteBack(resp, src, dst)
-			}
+			// Upstream resolution may block for seconds; keep the single UDP
+			// reader free so other DNS queries and proxied datagrams are not
+			// starved behind a slow upstream.
+			query := append([]byte(nil), payload...)
+			go func() {
+				if resp := r.DNS.HandleUDP(query, src, dst); resp != nil {
+					_ = r.UDP.WriteBack(resp, src, dst)
+				}
+			}()
 			continue
 		}
 		key := udpKey{src: src, dst: dst}
@@ -240,7 +330,7 @@ func (r *Relay) flow(key udpKey, src, dst netip.AddrPort) *udpFlow {
 	r.mu.Lock()
 	if existing, ok := r.flows[key]; ok {
 		r.mu.Unlock()
-		pc.Close()
+		_ = pc.Close()
 		return existing
 	}
 	r.flows[key] = f
@@ -270,7 +360,7 @@ func (r *Relay) drop(key udpKey, f *udpFlow) {
 		delete(r.flows, key)
 	}
 	r.mu.Unlock()
-	f.closeOnce.Do(func() { f.pc.Close() })
+	f.closeOnce.Do(func() { _ = f.pc.Close() })
 }
 
 func (r *Relay) janitor(ctx context.Context) {

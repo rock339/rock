@@ -3,10 +3,13 @@
 package proxy
 
 import (
+	"encoding/binary"
 	"net"
 	"net/netip"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func newUDPReplyTestSource(t *testing.T) *TProxyUDPSource {
@@ -99,6 +102,41 @@ func TestRelaySweepClosesIdleReplySockets(t *testing.T) {
 		t.Fatal("relay sweep did not evict the idle reply socket")
 	}
 	requireUDPClosed(t, replyConn)
+}
+
+func makeCmsg(level, typ int32, data []byte) []byte {
+	cmsgLen := 16 + len(data)
+	b := make([]byte, (cmsgLen+7)&^7)
+	binary.NativeEndian.PutUint64(b[0:8], uint64(cmsgLen))
+	binary.NativeEndian.PutUint32(b[8:12], uint32(level))
+	binary.NativeEndian.PutUint32(b[12:16], uint32(typ))
+	copy(b[16:], data)
+	return b
+}
+
+func TestParseOrigDstIPv4AndIPv6(t *testing.T) {
+	unrelated := makeCmsg(unix.SOL_SOCKET, 29 /* SO_TIMESTAMP */, make([]byte, 16))
+
+	v4 := make([]byte, 16) // sockaddr_in: family(2) port(2) addr(4) pad
+	binary.BigEndian.PutUint16(v4[2:4], 8080)
+	copy(v4[4:8], []byte{192, 168, 1, 9})
+	oob4 := append(append([]byte(nil), unrelated...), makeCmsg(unix.SOL_IP, unix.IP_ORIGDSTADDR, v4)...)
+	got, ok := parseOrigDst(oob4)
+	if !ok || got.String() != "192.168.1.9:8080" {
+		t.Fatalf("ipv4 origdst = %v ok=%v", got, ok)
+	}
+
+	v6 := make([]byte, 28) // sockaddr_in6: family(2) port(2) flowinfo(4) addr(16) scope(4)
+	binary.BigEndian.PutUint16(v6[2:4], 5353)
+	copy(v6[8:24], net.ParseIP("2001:db8::1").To16())
+	oob6 := append(append([]byte(nil), unrelated...), makeCmsg(unix.SOL_IPV6, unix.IPV6_ORIGDSTADDR, v6)...)
+	got, ok = parseOrigDst(oob6)
+	if !ok || got.String() != "[2001:db8::1]:5353" {
+		t.Fatalf("ipv6 origdst = %v ok=%v", got, ok)
+	}
+	if _, ok := parseOrigDst(unrelated); ok {
+		t.Fatal("unrelated cmsg must not match")
+	}
 }
 
 func TestAcquireAndReleaseReplySharesSocket(t *testing.T) {

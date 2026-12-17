@@ -18,7 +18,7 @@ func newDNSHandler(cfg *config.Config, art *compiler.Artifact, projector dns.Pro
 	upstreams := map[string]dns.Upstream{}
 	names := map[string]bool{}
 	for name, raw := range cfg.DNS.Upstreams {
-		up, err := dns.NewUpstream(name, raw)
+		up, err := dns.NewUpstream(name, raw, dns.WithMark(cfg.Global.SoMark))
 		if err != nil {
 			return nil, err
 		}
@@ -38,6 +38,7 @@ func newDNSHandler(cfg *config.Config, art *compiler.Artifact, projector dns.Pro
 		Cache:      dns.NewCache(cfg.DNS.MaxSize),
 		Matcher:    matcher,
 		Upstreams:  upstreams,
+		Mark:       cfg.Global.SoMark,
 		Projector:  projector,
 		Optimistic: time.Duration(cfg.DNS.OptimisticTTL) * time.Second,
 		StaleReply: uint32(cfg.DNS.StaleReplyTTL),

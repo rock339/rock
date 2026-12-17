@@ -97,14 +97,6 @@ func (e *SyntaxError) Error() string {
 
 func isSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\r' }
 
-func isWordByte(c byte) bool {
-	switch c {
-	case ' ', '\t', '\r', '\n', '{', '}', '(', ')', '[', ']', ',', '!', '\'', '"', '#':
-		return false
-	}
-	return true
-}
-
 func lex(file string, src []byte) ([]token, error) {
 	var out []token
 	line, col := 1, 1

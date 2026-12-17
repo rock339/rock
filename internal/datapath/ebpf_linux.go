@@ -68,6 +68,9 @@ func (b *EBPF) Load(ctx context.Context, opts Options) error {
 		}
 	}
 	if opts.ConnStateSize > 0 {
+		if opts.ConnStateSize < 1024 || opts.ConnStateSize > 1<<20 {
+			return fmt.Errorf("conn_state_size %d out of range [1024, 1048576]", opts.ConnStateSize)
+		}
 		if m, ok := spec.Maps[ebpfabi.MapConnState]; ok {
 			m.MaxEntries = opts.ConnStateSize
 		}
@@ -77,6 +80,18 @@ func (b *EBPF) Load(ctx context.Context, opts Options) error {
 	coll, err := ebpf.NewCollection(spec)
 	if err != nil {
 		return fmt.Errorf("load eBPF collection: %w", err)
+	}
+	for _, name := range []string{ebpfabi.MapRules, ebpfabi.MapRulesMeta, ebpfabi.MapActiveSlot, ebpfabi.MapLPM, ebpfabi.MapConnState, ebpfabi.MapStats, ebpfabi.MapRedirect, ebpfabi.MapListenSock, ebpfabi.MapDomainBits} {
+		if coll.Maps[name] == nil {
+			coll.Close()
+			return fmt.Errorf("object is missing map %q", name)
+		}
+	}
+	for _, name := range []string{ebpfabi.ProgIngress, ebpfabi.ProgEgress, ebpfabi.ProgRock0Peer, ebpfabi.ProgRock0} {
+		if coll.Programs[name] == nil {
+			coll.Close()
+			return fmt.Errorf("object is missing program %q", name)
+		}
 	}
 	b.coll = coll
 	b.opts = opts
@@ -95,18 +110,6 @@ func (b *EBPF) Load(ctx context.Context, opts Options) error {
 		tpl := spec.Maps[ebpfabi.MapLPM].InnerMap
 		b.innerMax = tpl.MaxEntries
 		b.innerFlags = tpl.Flags
-	}
-	for _, name := range []string{ebpfabi.MapRules, ebpfabi.MapRulesMeta, ebpfabi.MapActiveSlot, ebpfabi.MapLPM, ebpfabi.MapRedirect, ebpfabi.MapListenSock, ebpfabi.MapDomainBits} {
-		if coll.Maps[name] == nil {
-			coll.Close()
-			return fmt.Errorf("object is missing map %q", name)
-		}
-	}
-	for _, name := range []string{ebpfabi.ProgIngress, ebpfabi.ProgEgress, ebpfabi.ProgRock0Peer, ebpfabi.ProgRock0} {
-		if coll.Programs[name] == nil {
-			coll.Close()
-			return fmt.Errorf("object is missing program %q", name)
-		}
 	}
 	return nil
 }
@@ -134,10 +137,10 @@ func (b *EBPF) ProgramPolicy(ctx context.Context, slot uint32, a *compiler.Artif
 		}
 		idx := base + uint32(i)
 		if err := b.lpm.Update(idx, inner, ebpf.UpdateAny); err != nil {
-			inner.Close()
+			_ = inner.Close()
 			return fmt.Errorf("install LPM %d at %d: %w", i, idx, err)
 		}
-		inner.Close()
+		_ = inner.Close()
 	}
 	return nil
 }
@@ -166,7 +169,7 @@ func newLPMMap(set compiler.LPMSet, maxEntries, flags uint32) (*ebpf.Map, error)
 		k := lpmKey(p)
 		v := uint32(1)
 		if err := m.Update(k, v, ebpf.UpdateAny); err != nil {
-			m.Close()
+			_ = m.Close()
 			return nil, fmt.Errorf("insert %s: %w", p, err)
 		}
 	}

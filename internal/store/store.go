@@ -19,6 +19,10 @@ import (
 // ErrNotFound is returned when a row does not exist.
 var ErrNotFound = errors.New("not found")
 
+// ErrAlreadyInitialized is returned when the single-owner administrator slot
+// is already taken.
+var ErrAlreadyInitialized = errors.New("administrator already exists")
+
 type Store struct {
 	db   *sql.DB
 	path string
@@ -34,7 +38,7 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("store: create state dir: %w", err)
 		}
 	}
-	dsn := path
+	var dsn string
 	if path != ":memory:" {
 		dsn = "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 	} else {
@@ -49,7 +53,7 @@ func Open(path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, path: path}
 	if err := s.migrate(); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
@@ -152,6 +156,28 @@ func (s *Store) CreateUser(ctx context.Context, username, passwordHash, recovery
 		 VALUES (?, ?, ?, 'admin', ?, ?)`, username, passwordHash, recoveryHash, now, now)
 	if err != nil {
 		return nil, fmt.Errorf("store: create user: %w", err)
+	}
+	id, _ := res.LastInsertId()
+	return s.UserByID(ctx, id)
+}
+
+// CreateFirstUser atomically creates the sole administrator. Concurrent setup
+// requests race at the SQL layer instead of through a check-then-insert gap.
+func (s *Store) CreateFirstUser(ctx context.Context, username, passwordHash, recoveryHash string) (*User, error) {
+	now := time.Now().Unix()
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO users (username, password_hash, recovery_hash, role, created_at, updated_at)
+		 SELECT ?, ?, ?, 'admin', ?, ?
+		 WHERE NOT EXISTS (SELECT 1 FROM users)`, username, passwordHash, recoveryHash, now, now)
+	if err != nil {
+		return nil, fmt.Errorf("store: create user: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, ErrAlreadyInitialized
 	}
 	id, _ := res.LastInsertId()
 	return s.UserByID(ctx, id)
@@ -274,7 +300,7 @@ func (s *Store) ListSessions(ctx context.Context, userID int64) ([]Session, erro
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []Session
 	for rows.Next() {
 		v, err := scanSession(rows)
@@ -331,7 +357,7 @@ func (s *Store) ListAudit(ctx context.Context, limit int, before int64, action s
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []AuditRecord
 	for rows.Next() {
 		var v AuditRecord
@@ -360,7 +386,7 @@ func (s *Store) Settings(ctx context.Context) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := map[string]string{}
 	for rows.Next() {
 		var k, v string
@@ -422,7 +448,7 @@ func (s *Store) ListTokens(ctx context.Context, userID int64) ([]APIToken, error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []APIToken
 	for rows.Next() {
 		var t APIToken

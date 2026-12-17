@@ -161,17 +161,17 @@ func replaceConfig(path, content string) (string, error) {
 	}
 	tmpName := tmp.Name()
 	if _, err := tmp.WriteString(content); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
 		return "", err
 	}
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
 		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return "", err
 	}
 	backup := path + ".bak"
@@ -179,12 +179,12 @@ func replaceConfig(path, content string) (string, error) {
 		// Keep a single backup generation.
 		_ = os.Remove(backup)
 		if err := os.Rename(path, backup); err != nil {
-			os.Remove(tmpName)
+			_ = os.Remove(tmpName)
 			return "", err
 		}
 	}
 	if err := os.Rename(tmpName, path); err != nil {
-		os.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return backup, err
 	}
 	return backup, nil
@@ -201,7 +201,7 @@ func topologyEqual(a, b *config.Config) bool {
 // malformed URL fails at validate time instead of the first query.
 func checkDNSUpstreams(cfg *config.Config) error {
 	for name, raw := range cfg.DNS.Upstreams {
-		up, err := dns.NewUpstream(name, raw)
+		up, err := dns.NewUpstream(name, raw, dns.WithMark(cfg.Global.SoMark))
 		if err != nil {
 			return err
 		}

@@ -239,7 +239,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	setSSEHeaders(w)
 	ch, cancel := s.events.Subscribe()
 	defer cancel()
-	fmt.Fprintf(w, "event: hello\ndata: %s\n\n", jsonString(map[string]any{
+	_, _ = fmt.Fprintf(w, "event: hello\ndata: %s\n\n", jsonString(map[string]any{
 		"api":            "v1",
 		"version":        s.opts.Version,
 		"time":           time.Now().Unix(),
@@ -254,10 +254,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case ev := <-ch:
 			payload, _ := json.Marshal(ev)
-			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, payload)
+			_, _ = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, payload)
 			flusher.Flush()
 		case <-keep.C:
-			fmt.Fprint(w, ": ping\n\n")
+			_, _ = fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		}
 	}
@@ -282,7 +282,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		payload, _ := json.Marshal(entry)
-		fmt.Fprintf(w, "event: log\ndata: %s\n\n", payload)
+		_, _ = fmt.Fprintf(w, "event: log\ndata: %s\n\n", payload)
 	}
 	flusher.Flush()
 	keep := time.NewTicker(15 * time.Second)
@@ -296,10 +296,10 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			payload, _ := json.Marshal(entry)
-			fmt.Fprintf(w, "event: log\ndata: %s\n\n", payload)
+			_, _ = fmt.Fprintf(w, "event: log\ndata: %s\n\n", payload)
 			flusher.Flush()
 		case <-keep.C:
-			fmt.Fprint(w, ": ping\n\n")
+			_, _ = fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		}
 	}
@@ -327,7 +327,7 @@ func (s *Server) handleDNSLog(w http.ResponseWriter, r *http.Request) {
 	setSSEHeaders(w)
 	ch, cancel := s.dnslog.Subscribe()
 	defer cancel()
-	fmt.Fprint(w, "event: hello\ndata: {}\n\n")
+	_, _ = fmt.Fprint(w, "event: hello\ndata: {}\n\n")
 	flusher.Flush()
 	keep := time.NewTicker(15 * time.Second)
 	defer keep.Stop()
@@ -337,10 +337,10 @@ func (s *Server) handleDNSLog(w http.ResponseWriter, r *http.Request) {
 			return
 		case ev := <-ch:
 			payload, _ := json.Marshal(ev)
-			fmt.Fprintf(w, "event: dns\ndata: %s\n\n", payload)
+			_, _ = fmt.Fprintf(w, "event: dns\ndata: %s\n\n", payload)
 			flusher.Flush()
 		case <-keep.C:
-			fmt.Fprint(w, ": ping\n\n")
+			_, _ = fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		}
 	}

@@ -33,10 +33,13 @@ func echoServer(t *testing.T) (string, func()) {
 			if err != nil {
 				return
 			}
-			go func(c net.Conn) { defer c.Close(); io.Copy(c, c) }(c)
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				_, _ = io.Copy(c, c)
+			}(c)
 		}
 	}()
-	return ln.Addr().String(), func() { ln.Close() }
+	return ln.Addr().String(), func() { _ = ln.Close() }
 }
 
 func TestRelayTCP(t *testing.T) {
@@ -49,13 +52,13 @@ func TestRelayTCP(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r := &Relay{TCP: ln, Resolver: fixedResolver{d: outbound.NewDirect(0), target: echo}}
-	go r.Serve(ctx)
+	go func() { _ = r.Serve(ctx) }()
 
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := c.Write([]byte("relay")); err != nil {
 		t.Fatal(err)
@@ -66,6 +69,54 @@ func TestRelayTCP(t *testing.T) {
 	}
 	if string(buf) != "relay" {
 		t.Fatalf("echo = %q", buf)
+	}
+}
+
+func TestRelayTCPHalfClose(t *testing.T) {
+	// The upstream waits for EOF (client FIN) before writing its answer.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		data, _ := io.ReadAll(c)
+		_, _ = c.Write(append([]byte("reply:"), data...))
+	}()
+	target := ln.Addr().String()
+
+	rl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &Relay{TCP: rl, Resolver: fixedResolver{d: outbound.NewDirect(0), target: target}}
+	go func() { _ = r.Serve(ctx) }()
+
+	c, err := net.Dial("tcp", rl.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Write([]byte("request")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "reply:request" {
+		t.Fatalf("half-close response = %q, want %q", got, "reply:request")
 	}
 }
 
@@ -89,18 +140,18 @@ func TestRelayPassesABIL4Protocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	tcpRelay := &Relay{TCP: ln, Resolver: resolver}
-	go tcpRelay.Serve(ctx)
+	go func() { _ = tcpRelay.Serve(ctx) }()
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.Close()
+	_ = c.Close()
 
 	src := netip.MustParseAddrPort("127.0.0.1:40000")
 	dst := netip.MustParseAddrPort("127.0.0.1:40001")
 	fake := newFakeUDP(src, dst)
 	udpRelay := &Relay{UDP: fake, Resolver: resolver}
-	go udpRelay.Serve(ctx)
+	go func() { _ = udpRelay.Serve(ctx) }()
 	fake.in <- []byte("x")
 
 	seen := map[uint8]int{}
@@ -150,7 +201,7 @@ func TestRelayUDP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer echo.Close()
+	defer func() { _ = echo.Close() }()
 	go func() {
 		b := make([]byte, 2048)
 		for {
@@ -158,7 +209,7 @@ func TestRelayUDP(t *testing.T) {
 			if err != nil {
 				return
 			}
-			echo.WriteToUDP(b[:n], from)
+			_, _ = echo.WriteToUDP(b[:n], from)
 		}
 	}()
 	src := netip.MustParseAddrPort("127.0.0.1:40000")
@@ -167,7 +218,7 @@ func TestRelayUDP(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r := &Relay{UDP: fake, Resolver: fixedResolver{d: outbound.NewDirect(0), target: echo.LocalAddr().String()}, IdleUDP: time.Second}
-	go r.Serve(ctx)
+	go func() { _ = r.Serve(ctx) }()
 
 	fake.in <- []byte("udp-relay")
 	select {
@@ -191,7 +242,7 @@ func (f *fakeDNS) HandleUDP(payload []byte, client, dst netip.AddrPort) []byte {
 }
 func (f *fakeDNS) HandleTCP(ctx context.Context, conn net.Conn, client, dst netip.AddrPort) {
 	f.tcpCalls++
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	var l [2]byte
 	if _, err := io.ReadFull(conn, l[:]); err != nil {
 		return
@@ -203,7 +254,7 @@ func (f *fakeDNS) HandleTCP(ctx context.Context, conn net.Conn, client, dst neti
 	}
 	resp := append([]byte("tcp:"), buf...)
 	out := append([]byte{byte(len(resp) >> 8), byte(len(resp))}, resp...)
-	conn.Write(out)
+	_, _ = conn.Write(out)
 }
 
 func TestRelayDNSIntercept(t *testing.T) {
@@ -214,7 +265,7 @@ func TestRelayDNSIntercept(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r := &Relay{UDP: fake, DNS: fd, Resolver: fixedResolver{d: outbound.NewDirect(0), target: "127.0.0.1:9"}}
-	go r.Serve(ctx)
+	go func() { _ = r.Serve(ctx) }()
 	fake.in <- []byte("query")
 	select {
 	case got := <-fake.out:
@@ -232,18 +283,18 @@ func TestRelayDNSIntercept(t *testing.T) {
 	r2 := &Relay{TCP: ln, DNS: fd, Dst: func(net.Conn) netip.AddrPort {
 		return netip.MustParseAddrPort("192.0.2.1:53")
 	}, Resolver: fixedResolver{d: outbound.NewDirect(0), target: "127.0.0.1:9"}}
-	go r2.Serve(ctx)
+	go func() { _ = r2.Serve(ctx) }()
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	c.Write([]byte{0, 3, 'a', 'b', 'c'})
+	defer func() { _ = c.Close() }()
+	_, _ = c.Write([]byte{0, 3, 'a', 'b', 'c'})
 	var l [2]byte
-	io.ReadFull(c, l[:])
+	_, _ = io.ReadFull(c, l[:])
 	n := int(l[0])<<8 | int(l[1])
 	buf := make([]byte, n)
-	io.ReadFull(c, buf)
+	_, _ = io.ReadFull(c, buf)
 	if string(buf) != "tcp:abc" || fd.tcpCalls != 1 {
 		t.Fatalf("tcp got %q calls=%d", buf, fd.tcpCalls)
 	}
@@ -259,14 +310,14 @@ func TestRelayTCP6(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r := &Relay{TCP6: ln, Resolver: fixedResolver{d: outbound.NewDirect(0), target: echo}}
-	go r.Serve(ctx)
+	go func() { _ = r.Serve(ctx) }()
 	c, err := net.Dial("tcp6", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
-	c.Write([]byte("v6"))
+	_, _ = c.Write([]byte("v6"))
 	buf := make([]byte, 2)
 	if _, err := io.ReadFull(c, buf); err != nil {
 		t.Fatal(err)

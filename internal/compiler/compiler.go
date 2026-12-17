@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rockproxy/rock/internal/config"
 	"github.com/rockproxy/rock/pkg/ebpfabi"
@@ -101,6 +102,9 @@ func Compile(cfg *config.Config) (*Artifact, error) {
 	}
 	if len(a.Rules) >= ebpfabi.MaxMatchSets {
 		a.Warnings = append(a.Warnings, fmt.Sprintf("rule table is %d/%d full", len(a.Rules), ebpfabi.MaxMatchSets))
+	}
+	if cfg.Global.SniffingTimeout != 30*time.Millisecond {
+		a.Warnings = append(a.Warnings, "global.sniffing_timeout has no effect: packet sniffing is not implemented in v1")
 	}
 	assignLPMIndices(a)
 	a.Hash = hashArtifact(a)
@@ -438,31 +442,31 @@ func assignLPMIndices(a *Artifact) {
 
 func hashArtifact(a *Artifact) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v=%d\n", a.Version)
+	_, _ = fmt.Fprintf(h, "v=%d\n", a.Version)
 	names := make([]string, 0, len(a.Outbounds))
 	for n := range a.Outbounds {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		fmt.Fprintf(h, "o:%s=%d\n", n, a.Outbounds[n])
+		_, _ = fmt.Fprintf(h, "o:%s=%d\n", n, a.Outbounds[n])
 	}
 	for i, r := range a.Rules {
-		fmt.Fprintf(h, "r:%d:%d:%d:%d:%d:%x:%d\n", i, r.Type, r.Not, r.Outbound, r.Mark, r.Value, r.Flags)
+		_, _ = fmt.Fprintf(h, "r:%d:%d:%d:%d:%d:%x:%d\n", i, r.Type, r.Not, r.Outbound, r.Mark, r.Value, r.Flags)
 	}
 	for _, d := range a.Domains {
-		fmt.Fprintf(h, "d:%d", d.RuleIndex)
+		_, _ = fmt.Fprintf(h, "d:%d", d.RuleIndex)
 		for _, p := range d.Patterns {
-			fmt.Fprintf(h, ":%s=%s", p.Kind, p.Value)
+			_, _ = fmt.Fprintf(h, ":%s=%s", p.Kind, p.Value)
 		}
-		fmt.Fprintln(h)
+		_, _ = fmt.Fprintln(h)
 	}
 	for i, set := range a.LPM {
-		fmt.Fprintf(h, "l:%d", i)
+		_, _ = fmt.Fprintf(h, "l:%d", i)
 		for _, p := range set.Prefixes {
-			fmt.Fprintf(h, ":%s", p.String())
+			_, _ = fmt.Fprintf(h, ":%s", p.String())
 		}
-		fmt.Fprintln(h)
+		_, _ = fmt.Fprintln(h)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

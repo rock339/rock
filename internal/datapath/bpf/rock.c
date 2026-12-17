@@ -659,7 +659,25 @@ int rock_rock0_ingress(struct __sk_buff *skb)
 	__builtin_memcpy(mac, e->smac, 6);
 	__builtin_memcpy(mac + 6, e->dmac, 6);
 	bpf_skb_store_bytes(skb, 0, mac, 12, 0);
-	return bpf_redirect(e->ifindex, BPF_F_INGRESS);
+	/* LAN replies carry the client's MAC as destination. Injecting them into
+	 * the LAN interface ingress makes the kernel classify them as
+	 * PACKET_OTHERHOST and drop them, so send them out the interface instead.
+	 * WAN replies target the host itself and stay on the ingress path. */
+	if (e->from_wan)
+		return bpf_redirect(e->ifindex, BPF_F_INGRESS);
+	return bpf_redirect(e->ifindex, 0);
+}
+
+/* tcp_syn_only returns 1 for a pure SYN opening a connection. Later packets
+ * must use the normal TCP lookup: assigning the listening socket to the
+ * third-handshake ACK makes the TCP stack treat it as an ACK on a LISTEN
+ * socket and answer with RST. */
+static __always_inline int tcp_syn_only(struct __sk_buff *skb, __u32 l4)
+{
+	__u8 flags = 0;
+	if (bpf_skb_load_bytes(skb, l4 + 13, &flags, sizeof(flags)))
+		return 0;
+	return (flags & 0x02) != 0 && (flags & 0x10) == 0;
 }
 
 /* Namespace side: only packets marked by the redirect path reach here.
@@ -695,12 +713,16 @@ int rock_rock0peer_ingress(struct __sk_buff *skb)
 			return TC_ACT_SHOT;
 		is_tcp = ip.protocol == IPPROTO_TCP;
 		key = is_tcp ? 0 : 1;
+		if (is_tcp && !tcp_syn_only(skb, l3 + (__u32)ip.ihl * 4))
+			return TC_ACT_OK;
 	} else {
 		struct ipv6hdr ip6 = {};
 		if (bpf_skb_load_bytes(skb, l3, &ip6, sizeof(ip6)))
 			return TC_ACT_SHOT;
 		is_tcp = ip6.nexthdr == IPPROTO_TCP;
 		key = is_tcp ? 2 : 1;
+		if (is_tcp && !tcp_syn_only(skb, l3 + sizeof(struct ipv6hdr)))
+			return TC_ACT_OK;
 	}
 
 	struct bpf_sock *sock = bpf_map_lookup_elem(&rock_listen_sock, &key);

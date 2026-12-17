@@ -27,6 +27,7 @@ type clientUpstream struct {
 	network  string // udp, tcp, tcp-tls
 	addr     string
 	retryTCP bool
+	dialer   *net.Dialer
 	client   *mdns.Client
 	dohURL   string
 	http     *http.Client
@@ -34,6 +35,7 @@ type clientUpstream struct {
 
 type upstreamOptions struct {
 	insecure bool
+	mark     uint32
 }
 
 // UpstreamOption customizes TLS verification (tests/local upstreams).
@@ -41,6 +43,19 @@ type UpstreamOption func(*upstreamOptions)
 
 func WithInsecureTLS() UpstreamOption {
 	return func(o *upstreamOptions) { o.insecure = true }
+}
+
+// WithMark sets SO_MARK on upstream sockets so rock's own resolver queries
+// bypass the datapath egress hook instead of being intercepted again.
+func WithMark(mark uint32) UpstreamOption {
+	return func(o *upstreamOptions) { o.mark = mark }
+}
+
+func upstreamDialer(mark uint32) *net.Dialer {
+	if mark == 0 {
+		return nil
+	}
+	return &net.Dialer{Timeout: 5 * time.Second, Control: markControl(mark)}
 }
 
 func NewUpstream(name, raw string, options ...UpstreamOption) (Upstream, error) {
@@ -58,26 +73,27 @@ func NewUpstream(name, raw string, options ...UpstreamOption) (Upstream, error) 
 		return nil, fmt.Errorf("dns upstream %q: missing host", name)
 	}
 	port := u.Port()
-	up := &clientUpstream{name: name}
+	dialer := upstreamDialer(o.mark)
+	up := &clientUpstream{name: name, dialer: dialer}
 	switch scheme {
 	case "udp":
 		if port == "" {
 			port = "53"
 		}
 		up.network, up.addr, up.retryTCP = "udp", net.JoinHostPort(host, port), true
-		up.client = &mdns.Client{Net: "udp", Timeout: 5 * time.Second}
+		up.client = &mdns.Client{Net: "udp", Timeout: 5 * time.Second, Dialer: dialer}
 	case "tcp":
 		if port == "" {
 			port = "53"
 		}
 		up.network, up.addr = "tcp", net.JoinHostPort(host, port)
-		up.client = &mdns.Client{Net: "tcp", Timeout: 5 * time.Second}
+		up.client = &mdns.Client{Net: "tcp", Timeout: 5 * time.Second, Dialer: dialer}
 	case "tcp+udp", "udp+tcp":
 		if port == "" {
 			port = "53"
 		}
 		up.network, up.addr, up.retryTCP = "udp", net.JoinHostPort(host, port), true
-		up.client = &mdns.Client{Net: "udp", Timeout: 5 * time.Second}
+		up.client = &mdns.Client{Net: "udp", Timeout: 5 * time.Second, Dialer: dialer}
 	case "tls":
 		if port == "" {
 			port = "853"
@@ -86,6 +102,7 @@ func NewUpstream(name, raw string, options ...UpstreamOption) (Upstream, error) 
 		up.client = &mdns.Client{
 			Net:       "tcp-tls",
 			Timeout:   5 * time.Second,
+			Dialer:    dialer,
 			TLSConfig: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: o.insecure},
 		}
 	case "https":
@@ -97,16 +114,17 @@ func NewUpstream(name, raw string, options ...UpstreamOption) (Upstream, error) 
 			path = "/dns-query"
 		}
 		up.dohURL = (&url.URL{Scheme: "https", Host: net.JoinHostPort(host, port), Path: path, RawQuery: u.RawQuery}).String()
-		up.http = &http.Client{
-			Timeout: 8 * time.Second,
-			Transport: &http.Transport{
-				Proxy: http.ProxyFromEnvironment,
-				TLSClientConfig: &tls.Config{
-					MinVersion:         tls.VersionTLS12,
-					InsecureSkipVerify: o.insecure,
-				},
+		transport := &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: o.insecure,
 			},
 		}
+		if dialer != nil {
+			transport.DialContext = dialer.DialContext
+		}
+		up.http = &http.Client{Timeout: 8 * time.Second, Transport: transport}
 	default:
 		return nil, fmt.Errorf("dns upstream %q: unsupported scheme %q", name, scheme)
 	}
@@ -124,7 +142,7 @@ func (u *clientUpstream) Exchange(ctx context.Context, req *mdns.Msg) (*mdns.Msg
 		return nil, err
 	}
 	if resp.Truncated && u.retryTCP {
-		tcp := &mdns.Client{Net: "tcp", Timeout: 5 * time.Second}
+		tcp := &mdns.Client{Net: "tcp", Timeout: 5 * time.Second, Dialer: u.dialer}
 		resp, _, err = tcp.ExchangeContext(ctx, req, u.addr)
 		return resp, err
 	}
@@ -146,7 +164,7 @@ func (u *clientUpstream) exchangeDoH(ctx context.Context, req *mdns.Msg) (*mdns.
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("doh %s: status %d", u.name, resp.StatusCode)
 	}
@@ -161,14 +179,21 @@ func (u *clientUpstream) exchangeDoH(ctx context.Context, req *mdns.Msg) (*mdns.
 	return out, nil
 }
 
-func (u *clientUpstream) Close() error { return nil }
+func (u *clientUpstream) Close() error {
+	if u.http != nil {
+		u.http.CloseIdleConnections()
+	}
+	return nil
+}
 
 // asisUpstream queries the address the client originally asked for.
-func asisUpstream(dst string) Upstream {
+func asisUpstream(dst string, mark uint32) Upstream {
+	dialer := upstreamDialer(mark)
 	return &clientUpstream{
 		name:    "asis",
 		network: "udp",
 		addr:    dst,
-		client:  &mdns.Client{Net: "udp", Timeout: 5 * time.Second},
+		dialer:  dialer,
+		client:  &mdns.Client{Net: "udp", Timeout: 5 * time.Second, Dialer: dialer},
 	}
 }

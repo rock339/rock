@@ -404,8 +404,9 @@ paths:
                 sport: { type: integer }
                 dport: { type: integer }
                 proto: { type: string, enum: [tcp, udp] }
+                domain: { type: string, description: 模拟该域名的 DNS 应答位图（缺省用实时 DNS 缓存投影） }
       responses:
-        '200': { description: 决策结果 }
+        '200': { description: 决策结果（含 domain_source: cache|request|none 与 domain_bits） }
         '400': { $ref: '#/components/responses/BadRequest' }
   /api/v1/connections:
     get:

@@ -40,7 +40,7 @@ routing {
   fallback: direct
 }
 `)
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 
 	id := art.Outbounds["socks"]
 	if _, ok := r.byID[id]; !ok {
@@ -84,7 +84,7 @@ routing {
   fallback: block
 }
 `)
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	client := netip.MustParseAddrPort("192.168.1.10:33333")
 	dst := netip.MustParseAddrPort("1.1.1.1:443")
 
@@ -108,7 +108,7 @@ routing {
   fallback: direct
 }
 `)
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	client := netip.MustParseAddrPort("192.168.1.10:33333")
 	dst := netip.MustParseAddrPort("1.1.1.1:443")
 
@@ -142,7 +142,7 @@ routing {
   fallback: direct
 }
 `)
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	r.SetDecisionSource(&fakeDecisionSource{found: false})
 	client := netip.MustParseAddrPort("192.168.1.10:33333")
 	dst := netip.MustParseAddrPort("1.1.1.1:443")
@@ -162,7 +162,7 @@ routing {
   fallback: direct
 }
 `)
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	client := netip.MustParseAddrPort("192.168.1.10:33333")
 	dst := netip.MustParseAddrPort("1.1.1.1:443")
 	d, _, err := r.Resolve(client, dst, ebpfabi.L4ProtoTCP)
@@ -189,7 +189,7 @@ routing {
   fallback: direct
 }
 `)
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	client := netip.MustParseAddrPort("192.168.1.10:33333")
 	d80 := netip.MustParseAddrPort("1.1.1.1:80")
 	d, target, err := r.Resolve(client, d80, 6)

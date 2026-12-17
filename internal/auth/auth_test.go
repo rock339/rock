@@ -54,8 +54,9 @@ func TestTokensAreUniqueAndHashed(t *testing.T) {
 	if HashToken(a) == a || len(HashToken(a)) != 64 {
 		t.Fatalf("hash = %q", HashToken(a))
 	}
-	if HashToken(a) != HashToken(a) {
-		t.Fatal("hash is not deterministic")
+	const sha256ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	if got := HashToken("abc"); got != sha256ABC {
+		t.Fatalf("HashToken(abc) = %q", got)
 	}
 	s, err := NewSessionSecret()
 	if err != nil {

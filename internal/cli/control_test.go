@@ -68,7 +68,7 @@ func TestApplyStoredOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	ctx := context.Background()
 	if err := st.SetSetting(ctx, "dns.upstreams", `{"stored":"tls://1.1.1.1:853"}`); err != nil {
 		t.Fatal(err)
@@ -129,7 +129,7 @@ routing { dip(1.2.3.0/24) -> proxy
 		t.Fatal(err)
 	}
 	st, _ := store.Open(filepath.Join(dir, "rock.db"))
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	if _, _, err := loadAndCompileWithStore(context.Background(), st, path); err != nil {
 		t.Fatalf("baseline: %v", err)
 	}

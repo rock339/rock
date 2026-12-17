@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"encoding/binary"
 	"net/netip"
 	"sync"
 	"time"
@@ -20,6 +21,14 @@ type cacheEntry struct {
 	bitmap     []uint32
 	ips        []netip.Addr
 	refreshing bool
+
+	// Packed response template (OPT TTLs untouched) used for allocation-light
+	// cache hits. wireValid is false when packing failed and the legacy
+	// deep-copy path must be used.
+	wireValid bool
+	wire      []byte
+	ttlOff    []int
+	ttlBase   []uint32
 }
 
 type Cache struct {
@@ -91,13 +100,144 @@ func (c *Cache) Put(name string, qtype uint16, msg *mdns.Msg, bitmap []uint32, i
 		}
 		delete(c.m, oldest)
 	}
+	stored := msg.Copy()
+	wire, offs, base, ok := buildWireTemplate(stored)
 	c.m[cacheKey{name, qtype}] = &cacheEntry{
-		msg:    msg.Copy(),
-		stored: now,
-		expiry: now.Add(ttl),
-		bitmap: append([]uint32(nil), bitmap...),
-		ips:    append([]netip.Addr(nil), ips...),
+		msg:       stored,
+		stored:    now,
+		expiry:    now.Add(ttl),
+		bitmap:    append([]uint32(nil), bitmap...),
+		ips:       append([]netip.Addr(nil), ips...),
+		wireValid: ok,
+		wire:      wire,
+		ttlOff:    offs,
+		ttlBase:   base,
 	}
+}
+
+// CacheHit is a cached response prepared for one request. Wire is the packed
+// template with ID and remaining TTLs patched; Msg is set only when the
+// template cannot be used (truncation needed or template unavailable) and the
+// caller must run the legacy truncate+pack path.
+type CacheHit struct {
+	Wire  []byte
+	Msg   *mdns.Msg
+	Stale bool
+}
+
+// GetForClient returns a ready-to-send response for a cached name.
+func (c *Cache) GetForClient(name string, qtype uint16, now time.Time, optimistic time.Duration, staleReply uint32, id uint16, maxSize int) (CacheHit, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, found := c.m[cacheKey{name, qtype}]
+	if !found {
+		return CacheHit{}, false
+	}
+	var stale bool
+	var ttlFor func(uint32) uint32
+	if now.Before(e.expiry) {
+		remain := uint32(e.expiry.Sub(now).Seconds())
+		ttlFor = func(orig uint32) uint32 {
+			if orig < remain {
+				return orig
+			}
+			return remain
+		}
+	} else if optimistic > 0 && now.Before(e.expiry.Add(optimistic)) {
+		stale = true
+		ttlFor = func(orig uint32) uint32 {
+			if orig < staleReply {
+				return orig
+			}
+			return staleReply
+		}
+	} else {
+		delete(c.m, cacheKey{name, qtype})
+		return CacheHit{}, false
+	}
+	if e.wireValid && len(e.wire) <= maxSize {
+		out := make([]byte, len(e.wire))
+		copy(out, e.wire)
+		binary.BigEndian.PutUint16(out[0:2], id)
+		for i, off := range e.ttlOff {
+			if off+4 <= len(out) {
+				binary.BigEndian.PutUint32(out[off:off+4], ttlFor(e.ttlBase[i]))
+			}
+		}
+		return CacheHit{Wire: out, Stale: stale}, true
+	}
+	msg := copyForClient(e.msg, ttlFor)
+	msg.Id = id
+	return CacheHit{Msg: msg, Stale: stale}, true
+}
+
+func skipWireName(w []byte, off int) (int, bool) {
+	for {
+		if off >= len(w) {
+			return 0, false
+		}
+		l := int(w[off])
+		if l == 0 {
+			return off + 1, true
+		}
+		if l&0xC0 == 0xC0 {
+			if off+2 > len(w) {
+				return 0, false
+			}
+			return off + 2, true
+		}
+		if l&0xC0 != 0 {
+			return 0, false
+		}
+		off += 1 + l
+		if off > len(w) {
+			return 0, false
+		}
+	}
+}
+
+// buildWireTemplate packs msg once and records the TTL fields of every
+// non-OPT resource record so cache hits can patch IDs/TTLs without copying or
+// repacking the message.
+func buildWireTemplate(msg *mdns.Msg) ([]byte, []int, []uint32, bool) {
+	wire, err := msg.Pack()
+	if err != nil || len(wire) < 12 {
+		return nil, nil, nil, false
+	}
+	qd := int(binary.BigEndian.Uint16(wire[4:6]))
+	an := int(binary.BigEndian.Uint16(wire[6:8]))
+	ns := int(binary.BigEndian.Uint16(wire[8:10]))
+	ar := int(binary.BigEndian.Uint16(wire[10:12]))
+	off := 12
+	for i := 0; i < qd; i++ {
+		n, ok := skipWireName(wire, off)
+		if !ok || n+4 > len(wire) {
+			return nil, nil, nil, false
+		}
+		off = n + 4
+	}
+	var offs []int
+	var base []uint32
+	for i := 0; i < an+ns+ar; i++ {
+		n, ok := skipWireName(wire, off)
+		if !ok || n+10 > len(wire) {
+			return nil, nil, nil, false
+		}
+		typ := binary.BigEndian.Uint16(wire[n : n+2])
+		rdlen := int(binary.BigEndian.Uint16(wire[n+8 : n+10]))
+		if n+10+rdlen > len(wire) {
+			return nil, nil, nil, false
+		}
+		if typ != mdns.TypeOPT {
+			offs = append(offs, n+4)
+			base = append(base, binary.BigEndian.Uint32(wire[n+4:n+8]))
+		}
+		off = n + 10 + rdlen
+	}
+	if off != len(wire) {
+		return nil, nil, nil, false
+	}
+	return wire, offs, base, true
 }
 
 func (c *Cache) MarkRefreshing(name string, qtype uint16, v bool) {
@@ -113,6 +253,45 @@ func (c *Cache) Refreshing(name string, qtype uint16) bool {
 	defer c.mu.Unlock()
 	e, ok := c.m[cacheKey{name, qtype}]
 	return ok && e.refreshing
+}
+
+// DomainBitmapForIP returns the bitmap projected for ip: the bitmap of the
+// most recent cached answer that contained ip. ok is false when no cached
+// answer contains ip (the kernel would have no entry either).
+func (c *Cache) DomainBitmapForIP(ip netip.Addr) ([32]uint32, bool) {
+	var out [32]uint32
+	if !ip.IsValid() {
+		return out, false
+	}
+	target := ip.Unmap()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	found := false
+	var latest time.Time
+	for _, e := range c.m {
+		if len(e.bitmap) != 32 {
+			continue
+		}
+		contains := false
+		for _, a := range e.ips {
+			if a.Unmap() == target {
+				contains = true
+				break
+			}
+		}
+		if !contains {
+			continue
+		}
+		if found && !e.stored.After(latest) {
+			continue
+		}
+		found = true
+		latest = e.stored
+		for i := 0; i < 32; i++ {
+			out[i] = e.bitmap[i]
+		}
+	}
+	return out, found
 }
 
 // Entry is one observable cache record.

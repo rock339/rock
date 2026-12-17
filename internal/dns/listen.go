@@ -47,7 +47,7 @@ func StartServer(ctx context.Context, h *Handler, addr string, logf func(format 
 	udpAddr := net.UDPAddr{IP: tcpAddr.IP, Port: tcp.Addr().(*net.TCPAddr).Port, Zone: tcpAddr.Zone}
 	udp, err := net.ListenUDP("udp", &udpAddr)
 	if err != nil {
-		tcp.Close()
+		_ = tcp.Close()
 		return nil, fmt.Errorf("dns.listen %q (udp): %w", addr, err)
 	}
 	s := &Server{Handler: h, Log: logf, tcp: tcp, udp: udp, done: make(chan struct{})}
@@ -57,7 +57,7 @@ func StartServer(ctx context.Context, h *Handler, addr string, logf func(format 
 	go func() {
 		select {
 		case <-ctx.Done():
-			s.Close()
+			_ = s.Close()
 		case <-s.done:
 		}
 	}()

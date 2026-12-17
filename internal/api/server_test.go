@@ -29,7 +29,7 @@ func get(t *testing.T, url, token string) (*http.Response, map[string]any) {
 	}
 	var body map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	return resp, body
 }
 

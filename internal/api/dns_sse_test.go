@@ -169,7 +169,7 @@ func TestEventsSSE(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" {
 		t.Fatalf("content type = %q", resp.Header.Get("Content-Type"))
 	}
@@ -193,7 +193,7 @@ func TestLogsSSE(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	got := readSSEUntil(t, resp.Body, "hello from the log hub")
 	if !strings.Contains(got, `"level":"warn"`) {
 		t.Fatalf("logs = %s", got)

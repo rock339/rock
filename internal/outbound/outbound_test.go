@@ -17,7 +17,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-func echoTCP(t *testing.T) (addr string, closeFn func()) {
+func echoTCP(t testing.TB) (addr string, closeFn func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -30,15 +30,15 @@ func echoTCP(t *testing.T) (addr string, closeFn func()) {
 				return
 			}
 			go func(c net.Conn) {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				_, _ = io.Copy(c, c)
 			}(c)
 		}
 	}()
-	return ln.Addr().String(), func() { ln.Close() }
+	return ln.Addr().String(), func() { _ = ln.Close() }
 }
 
-func echoUDP(t *testing.T) (addr string, closeFn func()) {
+func echoUDP(t testing.TB) (addr string, closeFn func()) {
 	t.Helper()
 	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -54,7 +54,7 @@ func echoUDP(t *testing.T) (addr string, closeFn func()) {
 			_, _ = c.WriteToUDP(buf[:n], from)
 		}
 	}()
-	return c.LocalAddr().String(), func() { c.Close() }
+	return c.LocalAddr().String(), func() { _ = c.Close() }
 }
 
 func roundTripTCP(t *testing.T, d Dialer, target string, payload []byte) {
@@ -65,7 +65,7 @@ func roundTripTCP(t *testing.T, d Dialer, target string, payload []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := c.Write(payload); err != nil {
 		t.Fatal(err)
@@ -81,7 +81,7 @@ func roundTripTCP(t *testing.T, d Dialer, target string, payload []byte) {
 
 // startSocks5 runs a minimal RFC1928 server supporting CONNECT and UDP
 // ASSOCIATE. auth may be empty.
-func startSocks5(t *testing.T, user, pass string) (addr string, closeFn func()) {
+func startSocks5(t testing.TB, user, pass string) (addr string, closeFn func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -106,7 +106,7 @@ func startSocks5(t *testing.T, user, pass string) (addr string, closeFn func()) 
 }
 
 func serveSocks5(c net.Conn, user, pass string, closers *[]io.Closer) {
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	var head [2]byte
 	if _, err := io.ReadFull(c, head[:]); err != nil || head[0] != 5 {
 		return
@@ -170,11 +170,11 @@ func serveSocks5(c net.Conn, user, pass string, closers *[]io.Closer) {
 			_, _ = c.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
 			return
 		}
-		defer up.Close()
+		defer func() { _ = up.Close() }()
 		if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
 			return
 		}
-		go io.Copy(up, c)
+		go func() { _, _ = io.Copy(up, c) }()
 		_, _ = io.Copy(c, up)
 	case socks5UDP:
 		udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -231,6 +231,23 @@ func serveSocks5(c net.Conn, user, pass string, closers *[]io.Closer) {
 	}
 }
 
+// bytesReader adapts a byte slice to io.Reader for the test SOCKS5 server.
+func bytesReader(b []byte) *byteReader { return &byteReader{b: b} }
+
+type byteReader struct {
+	b []byte
+	i int
+}
+
+func (r *byteReader) Read(p []byte) (int, error) {
+	if r.i >= len(r.b) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.b[r.i:])
+	r.i += n
+	return n, nil
+}
+
 func encodeAddrUnchecked(target string) []byte {
 	b, _ := encodeAddr(target)
 	return b
@@ -273,7 +290,7 @@ func TestSOCKS5UDP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pc.Close()
+	defer func() { _ = pc.Close() }()
 	if err := pc.WriteTo([]byte("udp-hello"), target); err != nil {
 		t.Fatal(err)
 	}
@@ -281,6 +298,7 @@ func TestSOCKS5UDP(t *testing.T) {
 	go func() {
 		payload, src, err := pc.ReadFrom()
 		if err != nil {
+			t.Errorf("udp ReadFrom: %v", err)
 			close(done)
 			return
 		}
@@ -301,25 +319,25 @@ func TestSOCKS5UDP(t *testing.T) {
 type ssHandler struct{}
 
 func (ssHandler) NewConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	up, err := net.Dial("tcp", metadata.Destination.String())
 	if err != nil {
 		return err
 	}
-	defer up.Close()
-	go io.Copy(up, conn)
+	defer func() { _ = up.Close() }()
+	go func() { _, _ = io.Copy(up, conn) }()
 	_, _ = io.Copy(conn, up)
 	return nil
 }
 
 func (ssHandler) NewPacket(ctx context.Context, conn N.PacketConn, b *buf.Buffer, metadata M.Metadata) error {
 	defer b.Release()
-	conn.WritePacket(b, metadata.Source)
+	_ = conn.WritePacket(b, metadata.Source)
 	return nil
 }
 
 func (ssHandler) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata M.Metadata) error {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	for {
 		b := buf.NewPacket()
 		dst, err := conn.ReadPacket(b)
@@ -358,7 +376,7 @@ func startSS2022(t *testing.T, method, password string) (addr string, closeFn fu
 			}(c)
 		}
 	}()
-	return ln.Addr().String(), func() { ln.Close() }
+	return ln.Addr().String(), func() { _ = ln.Close() }
 }
 
 func ssURL(method, password, addr string) string {

@@ -24,6 +24,7 @@ type Handler struct {
 	Cache      *Cache
 	Matcher    *domain.Matcher
 	Projector  Projector
+	Mark       uint32
 	Upstreams  map[string]Upstream
 	Optimistic time.Duration
 	StaleReply uint32
@@ -88,7 +89,7 @@ func (h *Handler) lookupUpstream(name string) Upstream {
 func (h *Handler) SetUpstreams(raw map[string]string) error {
 	next := make(map[string]Upstream, len(raw))
 	for name, url := range raw {
-		up, err := NewUpstream(name, url)
+		up, err := NewUpstream(name, url, WithMark(h.Mark))
 		if err != nil {
 			for _, u := range next {
 				_ = u.Close()
@@ -159,15 +160,20 @@ func (h *Handler) Handle(payload []byte, client, dst netip.AddrPort, tcp bool) [
 	if staleReply == 0 {
 		staleReply = 30
 	}
-	base := QueryEvent{Name: qname, QType: q.Qtype, Client: client.String(), TCP: tcp}
-	if msg, stale, ok := h.Cache.Get(qname, q.Qtype, h.now(), optimistic, staleReply); ok {
-		msg.Id = req.Id
-		if stale && !h.Cache.Refreshing(qname, q.Qtype) {
+	base := QueryEvent{Name: qname, QType: q.Qtype, TCP: tcp}
+	if h.OnQuery != nil {
+		base.Client = client.String()
+	}
+	if hit, ok := h.Cache.GetForClient(qname, q.Qtype, h.now(), optimistic, staleReply, req.Id, responseSize(req, tcp)); ok {
+		if hit.Stale && !h.Cache.Refreshing(qname, q.Qtype) {
 			go h.refresh(qname, q.Qtype, dst, client)
 		}
-		base.Cached, base.Stale = true, stale
+		base.Cached, base.Stale = true, hit.Stale
 		h.emit(base, start)
-		return pack(msg, req, tcp)
+		if hit.Wire != nil {
+			return hit.Wire
+		}
+		return pack(hit.Msg, req, tcp)
 	}
 
 	resp, ttl, upstream, err := h.resolve(req, qname, q.Qtype, dst)
@@ -283,7 +289,7 @@ func (h *Handler) resolveCtx(ctx context.Context, req *mdns.Msg, qname string, q
 		if !dst.IsValid() || dst.Port() == 0 {
 			return nil, 0, pick, fmt.Errorf("asis without a destination (dns.listen needs an explicit upstream fallback)")
 		}
-		up = asisUpstream(dst.String())
+		up = asisUpstream(dst.String(), h.Mark)
 	} else {
 		up = h.lookupUpstream(pick)
 		if up == nil {
@@ -327,7 +333,8 @@ func (h *Handler) store(qname string, qtype uint16, msg *mdns.Msg, ttl time.Dura
 	matcher := h.Matcher
 	h.matcherMu.RUnlock()
 	if matcher != nil {
-		bitmap = matcher.Bitmap(qname)
+		arr := matcher.BitmapArray(qname)
+		bitmap = arr[:]
 	}
 	h.Cache.Put(qname, qtype, msg, bitmap, ips, ttl, h.now())
 	if h.Projector != nil && len(bitmap) == 32 {
@@ -395,16 +402,21 @@ func normalizeName(s string) string {
 	return strings.ToLower(strings.TrimSuffix(s, "."))
 }
 
-func pack(msg *mdns.Msg, req *mdns.Msg, tcp bool) []byte {
+func responseSize(req *mdns.Msg, tcp bool) int {
 	size := 512
 	if tcp {
-		size = 65535
-	} else if opt := req.IsEdns0(); opt != nil {
+		return 65535
+	}
+	if opt := req.IsEdns0(); opt != nil {
 		if s := int(opt.UDPSize()); s > size {
 			size = s
 		}
 	}
-	msg.Truncate(size)
+	return size
+}
+
+func pack(msg *mdns.Msg, req *mdns.Msg, tcp bool) []byte {
+	msg.Truncate(responseSize(req, tcp))
 	wire, err := msg.Pack()
 	if err != nil {
 		return nil
@@ -425,8 +437,11 @@ func (h *Handler) HandleUDP(payload []byte, client, dst netip.AddrPort) []byte {
 
 // HandleTCP serves length-prefixed DNS over one accepted TCP connection.
 func (h *Handler) HandleTCP(ctx context.Context, conn net.Conn, client, dst netip.AddrPort) {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	for {
+		// Bound idle/slow clients so an accepted connection cannot pin a
+		// goroutine forever.
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 		var l [2]byte
 		if _, err := io.ReadFull(conn, l[:]); err != nil {
 			return
@@ -446,6 +461,7 @@ func (h *Handler) HandleTCP(ctx context.Context, conn net.Conn, client, dst neti
 		if len(resp) > 65535 {
 			return
 		}
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		out := []byte{byte(len(resp) >> 8), byte(len(resp))}
 		out = append(out, resp...)
 		if _, err := conn.Write(out); err != nil {

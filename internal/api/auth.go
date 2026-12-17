@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -267,8 +268,12 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error(), nil)
 		return
 	}
-	user, err := s.opts.Store.CreateUser(r.Context(), name, hash, recoveryHash)
+	user, err := s.opts.Store.CreateFirstUser(r.Context(), name, hash, recoveryHash)
 	if err != nil {
+		if errors.Is(err, store.ErrAlreadyInitialized) {
+			writeError(w, http.StatusConflict, "state_conflict", "an administrator already exists", nil)
+			return
+		}
 		writeError(w, http.StatusConflict, "state_conflict", "cannot create the administrator", nil)
 		return
 	}

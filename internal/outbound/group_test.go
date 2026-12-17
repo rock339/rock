@@ -93,7 +93,7 @@ func TestFixedSelectRandom(t *testing.T) {
 		t.Fatal("fixed must use member 0")
 	}
 	s, _ := NewGroup("s", "select", []Dialer{a, b}, 0)
-	s.SetSelected(1)
+	_ = s.SetSelected(1)
 	if d, _ := s.pick(); d.Name() != "b" {
 		t.Fatal("select index")
 	}

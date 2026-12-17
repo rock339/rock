@@ -17,6 +17,11 @@ type Packet struct {
 	Dport   uint16
 	L4Proto uint8
 	IPVer   uint8
+	// DomainBits is the DNS answer bitmap for Dip: bit i belongs to the
+	// domain() match set at index i (rock_domain_bitmap in the kernel). A
+	// non-nil zero bitmap means "no projected domains" for Dip; nil means the
+	// bitmap is unavailable and a live domain() selector returns Unknown.
+	DomainBits *ebpfabi.DomainBitmap
 }
 
 // Result is one routing decision.
@@ -43,15 +48,19 @@ func Evaluate(a *compiler.Artifact, p Packet) Result {
 			if ms.Type == ebpfabi.MatchDomainSet {
 				// A preceding AND condition has already failed (bad) or the
 				// subrule already matched (good) in which case this branch is
-				// skipped; otherwise domain() decides and needs kernel state.
-				return Result{
-					Unknown:   true,
-					Reason:    "domain() requires the kernel DNS/IP bitmap decision",
-					RuleIndex: i,
-					SetIndex:  i,
+				// skipped; otherwise domain() decides and needs the bitmap.
+				if p.DomainBits == nil {
+					return Result{
+						Unknown:   true,
+						Reason:    "domain() requires the kernel DNS/IP bitmap decision",
+						RuleIndex: i,
+						SetIndex:  i,
+					}
 				}
-			}
-			if hit(a, ms, p) {
+				if domainHit(p.DomainBits, i) {
+					good = true
+				}
+			} else if hit(a, ms, p) {
 				good = true
 			}
 		}
@@ -98,6 +107,15 @@ func EvaluateNamed(a *compiler.Artifact, p Packet) Result {
 		}
 	}
 	return r
+}
+
+// domainHit mirrors MATCH_DOMAIN in rock.c: the bitmap bit index is the match
+// set index inside the active rule slot.
+func domainHit(bits *ebpfabi.DomainBitmap, index int) bool {
+	if bits == nil || index < 0 || index >= len(bits)*32 {
+		return false
+	}
+	return bits[index/32]&(uint32(1)<<(uint(index)%32)) != 0
 }
 
 func hit(a *compiler.Artifact, ms ebpfabi.MatchSet, p Packet) bool {

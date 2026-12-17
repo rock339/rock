@@ -412,6 +412,8 @@ func (s *Server) Serve(ctx context.Context) error {
 		Addr:              s.opts.Listen,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 	errCh := make(chan error, 1)
 	go func() {

@@ -33,8 +33,8 @@ func startUpstream(t *testing.T, ip string) (addr string, count *atomic.Int32, c
 		}
 		_ = w.WriteMsg(m)
 	})}
-	go srv.ActivateAndServe()
-	return pc.LocalAddr().String(), count, func() { srv.Shutdown() }
+	go func() { _ = srv.ActivateAndServe() }()
+	return pc.LocalAddr().String(), count, func() { _ = srv.Shutdown() }
 }
 
 func cfgFor(upstreamAddr, extraRouting string) *config.Config {

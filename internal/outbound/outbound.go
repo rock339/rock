@@ -10,7 +10,18 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"time"
 )
+
+// handshakeDeadline bounds proxy handshakes so a stalled peer cannot pin a
+// relay goroutine forever.
+func handshakeDeadline(ctx context.Context) time.Time {
+	deadline := time.Now().Add(10 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		return d
+	}
+	return deadline
+}
 
 var (
 	ErrNoMember       = errors.New("group has no member")
@@ -20,6 +31,8 @@ var (
 
 // PacketConn is a datagram channel to a proxy. WriteTo carries the final
 // destination for each packet; ReadFrom returns the source the proxy reported.
+// Callers must consume the payload of ReadFrom before calling it again: the
+// returned slice may alias an internal reusable buffer.
 type PacketConn interface {
 	WriteTo(payload []byte, dst string) error
 	ReadFrom() ([]byte, string, error)

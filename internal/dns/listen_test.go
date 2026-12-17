@@ -28,7 +28,7 @@ func TestListenServesUDPAndTCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	if srv.Addr() == "" || srv.Addr() == "127.0.0.1:0" {
 		t.Fatalf("addr = %q", srv.Addr())
 	}
@@ -59,7 +59,7 @@ func TestListenAsisFailsInsteadOfLooping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	req := new(mdns.Msg)
 	req.SetQuestion("loop.example.", mdns.TypeA)
@@ -97,7 +97,7 @@ func TestListenQueryEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	req := new(mdns.Msg)
 	req.SetQuestion("event.example.", mdns.TypeA)
 	if _, _, err := (&mdns.Client{Net: "udp", Timeout: time.Second}).Exchange(req, srv.Addr()); err != nil {

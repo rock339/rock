@@ -45,10 +45,10 @@ func TestUDPTruncatedRetriesTCP(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})}
 	tcpSrv := &mdns.Server{Listener: ln, Handler: mdns.HandlerFunc(answerA)}
-	go udpSrv.ActivateAndServe()
-	go tcpSrv.ActivateAndServe()
-	defer udpSrv.Shutdown()
-	defer tcpSrv.Shutdown()
+	go func() { _ = udpSrv.ActivateAndServe() }()
+	go func() { _ = tcpSrv.ActivateAndServe() }()
+	defer func() { _ = udpSrv.Shutdown() }()
+	defer func() { _ = tcpSrv.Shutdown() }()
 
 	up, err := NewUpstream("u", "udp://"+addr)
 	if err != nil {
@@ -107,8 +107,8 @@ func TestDoT(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := &mdns.Server{Listener: ln, Handler: mdns.HandlerFunc(answerA)}
-	go srv.ActivateAndServe()
-	defer srv.Shutdown()
+	go func() { _ = srv.ActivateAndServe() }()
+	defer func() { _ = srv.Shutdown() }()
 
 	up, err := NewUpstream("dot", "tls://"+ln.Addr().String(), WithInsecureTLS())
 	if err != nil {

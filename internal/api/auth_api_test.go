@@ -38,7 +38,7 @@ func loginNoJar(t *testing.T, url, user, pass string) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("login status = %d", resp.StatusCode)
 	}
@@ -175,7 +175,7 @@ func TestCookieCSRFAndTokenAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(resp.Body)
 		t.Fatalf("bearer write = %d %s", resp.StatusCode, b)
@@ -214,7 +214,7 @@ func TestTokenScopes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		var out map[string]any
 		raw, _ := io.ReadAll(resp.Body)
 		_ = json.Unmarshal(raw, &out)
@@ -262,7 +262,7 @@ func TestPasswordChangeRevokesOtherSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r2.Body.Close()
+	_ = r2.Body.Close()
 	if r2.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("other session still valid: %d", r2.StatusCode)
 	}
@@ -519,7 +519,7 @@ func TestOpenAPIAndUIAssets(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 || !strings.Contains(string(raw), "openapi:") {
 		t.Fatalf("openapi = %d %s", resp.StatusCode, raw)
 	}
@@ -541,7 +541,7 @@ func TestSessionCookieSecureOnTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	hash, _ := auth.HashPassword("password123")
 	if _, err := st.CreateUser(context.Background(), "admin", hash, ""); err != nil {
 		t.Fatal(err)
@@ -557,7 +557,7 @@ func TestSessionCookieSecureOnTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		t.Fatalf("login = %d", resp.StatusCode)
 	}
@@ -583,7 +583,7 @@ func TestExternalUIDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 || !strings.Contains(string(raw), "external-rock-ui") {
 		t.Fatalf("external ui = %d %s", resp.StatusCode, raw)
 	}

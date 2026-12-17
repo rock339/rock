@@ -62,7 +62,7 @@ func startDataplane(ctx context.Context, cfg *config.Config, art *compiler.Artif
 			h.Listeners.Close()
 		}
 		if h.Backend != nil {
-			h.Backend.Close()
+			_ = h.Backend.Close()
 		}
 		if h.checkerCancel != nil {
 			h.checkerCancel()

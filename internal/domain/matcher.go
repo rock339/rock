@@ -20,15 +20,21 @@ type pattern struct {
 }
 
 type Matcher struct {
-	sets map[int][]pattern
+	sets [][]pattern
 }
 
 func Build(sets []compiler.DomainSet) (*Matcher, error) {
-	m := &Matcher{sets: map[int][]pattern{}}
+	maxIdx := -1
 	for _, set := range sets {
 		if set.RuleIndex < 0 || set.RuleIndex >= BitmapWords*32 {
 			return nil, fmt.Errorf("domain set rule index %d out of range", set.RuleIndex)
 		}
+		if set.RuleIndex > maxIdx {
+			maxIdx = set.RuleIndex
+		}
+	}
+	m := &Matcher{sets: make([][]pattern, maxIdx+1)}
+	for _, set := range sets {
 		for _, p := range set.Patterns {
 			switch p.Kind {
 			case "suffix", "full", "keyword":
@@ -61,10 +67,11 @@ func (m *Matcher) match(p pattern, q string) bool {
 	return false
 }
 
-// Bitmap returns one bit per domain match set for qname.
-func (m *Matcher) Bitmap(qname string) []uint32 {
+// BitmapArray returns one bit per domain match set for qname. It avoids the
+// slice allocation of Bitmap on the DNS hot path.
+func (m *Matcher) BitmapArray(qname string) [BitmapWords]uint32 {
 	q := strings.ToLower(strings.TrimSuffix(qname, "."))
-	out := make([]uint32, BitmapWords)
+	var out [BitmapWords]uint32
 	for idx, pats := range m.sets {
 		for _, p := range pats {
 			if m.match(p, q) {
@@ -74,6 +81,12 @@ func (m *Matcher) Bitmap(qname string) []uint32 {
 		}
 	}
 	return out
+}
+
+// Bitmap returns one bit per domain match set for qname.
+func (m *Matcher) Bitmap(qname string) []uint32 {
+	b := m.BitmapArray(qname)
+	return b[:]
 }
 
 // Matches reports whether qname hits the set at idx (tests/debug).

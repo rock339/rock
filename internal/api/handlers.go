@@ -14,6 +14,7 @@ import (
 	"github.com/rockproxy/rock/internal/auth"
 	"github.com/rockproxy/rock/internal/compiler"
 	"github.com/rockproxy/rock/internal/config"
+	"github.com/rockproxy/rock/internal/domain"
 	"github.com/rockproxy/rock/internal/policy"
 	"github.com/rockproxy/rock/pkg/ebpfabi"
 )
@@ -184,7 +185,7 @@ func readBody(w http.ResponseWriter, r *http.Request, max int64) []byte {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "a request body is required", nil)
 		return nil
 	}
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }()
 	buf := make([]byte, 0, 4096)
 	tmp := make([]byte, 32*1024)
 	var total int64
@@ -254,12 +255,18 @@ func (s *Server) handleTrace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "capability_not_supported", "no compiled policy is attached", nil)
 		return
 	}
+	art := s.opts.Artifact()
+	if art == nil {
+		writeError(w, http.StatusNotImplemented, "capability_not_supported", "no compiled policy is attached", nil)
+		return
+	}
 	var body struct {
 		SourceIP   string `json:"sip"`
 		DestIP     string `json:"dip"`
 		SourcePort int    `json:"sport"`
 		DestPort   int    `json:"dport"`
 		Protocol   string `json:"proto"`
+		Domain     string `json:"domain"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -294,19 +301,48 @@ func (s *Server) handleTrace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "proto must be tcp or udp", nil)
 		return
 	}
-	res := policy.EvaluateNamed(s.opts.Artifact(), pkt)
+	// Resolve the domain() bitmap for dip: an explicit domain simulates a DNS
+	// answer; otherwise use what the live DNS cache projected into the kernel.
+	var bits ebpfabi.DomainBitmap
+	domainSource := "none"
+	if name := strings.TrimSuffix(strings.TrimSpace(body.Domain), "."); name != "" {
+		matcher, err := domain.Build(art.Domains)
+		if err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error(), nil)
+			return
+		}
+		copy(bits[:], matcher.Bitmap(name))
+		domainSource = "request"
+	} else if s.opts.DNS != nil && s.opts.DNS.Cache != nil {
+		if b, ok := s.opts.DNS.Cache.DomainBitmapForIP(dip); ok {
+			bits = ebpfabi.DomainBitmap(b)
+			domainSource = "cache"
+		}
+	}
+	pkt.DomainBits = &bits
+	res := policy.EvaluateNamed(art, pkt)
 	outboundName := res.OutboundName
 	if res.Unknown {
 		outboundName = "unknown"
 	}
+	domainBits := make([]int, 0)
+	for wi, word := range bits {
+		for b := 0; b < 32; b++ {
+			if word&(uint32(1)<<uint(b)) != 0 {
+				domainBits = append(domainBits, wi*32+b)
+			}
+		}
+	}
 	resp := map[string]any{
-		"matched":     res.Matched && !res.Unknown,
-		"outbound":    outboundName,
-		"outbound_id": res.Outbound,
-		"mark":        res.Mark,
-		"rule_index":  res.RuleIndex,
-		"set_index":   res.SetIndex,
-		"unknown":     res.Unknown,
+		"matched":       res.Matched && !res.Unknown,
+		"outbound":      outboundName,
+		"outbound_id":   res.Outbound,
+		"mark":          res.Mark,
+		"rule_index":    res.RuleIndex,
+		"set_index":     res.SetIndex,
+		"unknown":       res.Unknown,
+		"domain_source": domainSource,
+		"domain_bits":   domainBits,
 	}
 	if res.Unknown {
 		resp["reason"] = res.Reason

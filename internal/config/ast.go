@@ -60,11 +60,3 @@ func (b *Block) subBlocks() []*Block {
 	}
 	return out
 }
-
-func (b *Block) keys() []string {
-	out := make([]string, 0, len(b.Entries))
-	for _, e := range b.Entries {
-		out = append(out, e.Key)
-	}
-	return out
-}

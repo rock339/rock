@@ -125,7 +125,7 @@ func (c *Checker) probeTCP(ctx context.Context, d Dialer, raw string) (time.Dura
 	}
 	lat := time.Since(start)
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode >= 500 {
 		return 0, fmt.Errorf("check %s: status %d", raw, resp.StatusCode)
 	}
@@ -149,7 +149,7 @@ func (c *Checker) probeUDP(ctx context.Context, d Dialer, target string) (time.D
 	}
 	start := time.Now()
 	if err := pc.WriteTo(wire, net.JoinHostPort(host, port)); err != nil {
-		pc.Close()
+		_ = pc.Close()
 		return 0, err
 	}
 	type result struct {
@@ -163,13 +163,13 @@ func (c *Checker) probeUDP(ctx context.Context, d Dialer, target string) (time.D
 	}()
 	select {
 	case <-ctx.Done():
-		pc.Close()
+		_ = pc.Close()
 		return 0, ctx.Err()
 	case <-time.After(c.timeout()):
-		pc.Close()
+		_ = pc.Close()
 		return 0, fmt.Errorf("udp check %s: timeout", target)
 	case r := <-ch:
-		pc.Close()
+		_ = pc.Close()
 		if r.err != nil {
 			return 0, r.err
 		}

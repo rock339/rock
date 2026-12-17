@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 )
 
 // Direct dials the destination without a proxy. TCP direct traffic normally
@@ -11,11 +12,12 @@ import (
 // paths (marks, sniffed re-routing).
 type Direct struct {
 	name   string
+	mark   uint32
 	dialer *net.Dialer
 }
 
 func NewDirect(mark uint32) *Direct {
-	return &Direct{name: "direct", dialer: baseDialer(mark)}
+	return &Direct{name: "direct", mark: mark, dialer: baseDialer(mark)}
 }
 
 func (d *Direct) Name() string { return d.name }
@@ -25,20 +27,31 @@ func (d *Direct) DialContext(ctx context.Context, network, addr string) (net.Con
 }
 
 func (d *Direct) NewPacketConn(ctx context.Context) (PacketConn, error) {
-	c, err := net.ListenUDP("udp", nil)
+	lc := net.ListenConfig{Control: markControl(d.mark)}
+	pc, err := lc.ListenPacket(ctx, "udp", "")
 	if err != nil {
 		return nil, err
 	}
-	return &directPacketConn{conn: c}, nil
+	c, ok := pc.(*net.UDPConn)
+	if !ok {
+		_ = pc.Close()
+		return nil, fmt.Errorf("direct udp: unexpected packet conn %T", pc)
+	}
+	return &directPacketConn{conn: c, rbuf: make([]byte, 65535)}, nil
 }
 
 func (d *Direct) Close() error { return nil }
 
 type directPacketConn struct {
 	conn *net.UDPConn
+	rbuf []byte
 }
 
 func (c *directPacketConn) WriteTo(payload []byte, dst string) error {
+	if ap, err := netip.ParseAddrPort(dst); err == nil {
+		_, err = c.conn.WriteToUDPAddrPort(payload, ap)
+		return err
+	}
 	addr, err := net.ResolveUDPAddr("udp", dst)
 	if err != nil {
 		return fmt.Errorf("direct udp %q: %w", dst, err)
@@ -48,12 +61,11 @@ func (c *directPacketConn) WriteTo(payload []byte, dst string) error {
 }
 
 func (c *directPacketConn) ReadFrom() ([]byte, string, error) {
-	buf := make([]byte, 65535)
-	n, addr, err := c.conn.ReadFromUDP(buf)
+	n, addr, err := c.conn.ReadFromUDP(c.rbuf)
 	if err != nil {
 		return nil, "", err
 	}
-	return buf[:n], addr.String(), nil
+	return c.rbuf[:n], addr.String(), nil
 }
 
 func (c *directPacketConn) Close() error { return c.conn.Close() }

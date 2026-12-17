@@ -4,9 +4,39 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestCreateFirstUserSingleOwner(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	var created atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := s.CreateFirstUser(ctx, "admin", "hash", "recovery")
+			if err == nil {
+				created.Add(1)
+				return
+			}
+			if !errors.Is(err, ErrAlreadyInitialized) {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if created.Load() != 1 {
+		t.Fatalf("created %d users, want exactly 1", created.Load())
+	}
+	if n, err := s.UserCount(ctx); err != nil || n != 1 {
+		t.Fatalf("user count = %d, %v", n, err)
+	}
+}
 
 func openTest(t *testing.T) *Store {
 	t.Helper()
@@ -14,7 +44,7 @@ func openTest(t *testing.T) *Store {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
 

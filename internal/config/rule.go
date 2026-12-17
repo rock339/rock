@@ -1,6 +1,9 @@
 package config
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+)
 
 // Arg is a function argument, optionally keyed (`suffix: example.com`).
 type Arg struct {
@@ -31,25 +34,24 @@ type Rule struct {
 	Pos        Position
 }
 
-// Mark parses the optional `mark: 0x...` argument of an outbound.
+// Mark parses the optional `mark: 0x...` argument of an outbound. Any other
+// or extra argument is rejected so typos cannot be silently ignored.
 func (o OutboundRef) Mark() (uint32, error) {
-	for _, a := range o.Args {
-		if a.Key != "mark" {
-			return 0, fmt.Errorf("outbound %q: unsupported argument %q", o.Name, a.Key)
-		}
-		var v uint64
-		if _, err := fmt.Sscanf(a.Value, "0x%x", &v); err == nil {
-			if v > 0xFFFFFFFF {
-				return 0, fmt.Errorf("mark %q out of range", a.Value)
-			}
-			return uint32(v), nil
-		}
-		if _, err := fmt.Sscanf(a.Value, "%d", &v); err != nil || v > 0xFFFFFFFF {
-			return 0, fmt.Errorf("invalid mark %q", a.Value)
-		}
-		return uint32(v), nil
+	if len(o.Args) == 0 {
+		return 0, nil
 	}
-	return 0, nil
+	if len(o.Args) > 1 {
+		return 0, fmt.Errorf("outbound %q: at most one argument (mark) is supported", o.Name)
+	}
+	a := o.Args[0]
+	if a.Key != "mark" {
+		return 0, fmt.Errorf("outbound %q: unsupported argument %q", o.Name, a.Key)
+	}
+	v, err := strconv.ParseUint(a.Value, 0, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid mark %q", a.Value)
+	}
+	return uint32(v), nil
 }
 
 func parseRuleLine(file string, toks []token) (*Rule, error) {

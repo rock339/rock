@@ -24,6 +24,12 @@ type TProxyUDPSource struct {
 	// listener inside rockns; nil falls back to the current namespace.
 	Listen func(network, addr string) (*net.UDPConn, error)
 
+	// buf and oob are reused by ReadPacket. ReadPacket must be called by a
+	// single reader goroutine at a time (Relay.serveUDP); the returned payload
+	// stays valid until the next ReadPacket call.
+	buf []byte
+	oob []byte
+
 	mu      sync.Mutex
 	replies map[netip.AddrPort]*udpReplyConn
 	closed  bool
@@ -56,26 +62,28 @@ func NewTProxyUDPSource(conn *net.UDPConn) (*TProxyUDPSource, error) {
 	if setErr != nil {
 		return nil, fmt.Errorf("IP_RECVORIGDSTADDR: %w", setErr)
 	}
-	return &TProxyUDPSource{conn: conn, replies: map[netip.AddrPort]*udpReplyConn{}}, nil
+	return &TProxyUDPSource{
+		conn:    conn,
+		replies: map[netip.AddrPort]*udpReplyConn{},
+		buf:     make([]byte, 65535),
+		oob:     make([]byte, 256),
+	}, nil
 }
 
 func (s *TProxyUDPSource) ReadPacket() ([]byte, netip.AddrPort, netip.AddrPort, error) {
-	buf := make([]byte, 65535)
-	oob := make([]byte, 256)
-	n, oobn, _, src, err := s.conn.ReadMsgUDP(buf, oob)
+	n, oobn, _, src, err := s.conn.ReadMsgUDPAddrPort(s.buf, s.oob)
 	if err != nil {
 		return nil, netip.AddrPort{}, netip.AddrPort{}, err
 	}
-	srcAP, ok := addrPortOK(src)
-	if !ok {
-		return nil, netip.AddrPort{}, netip.AddrPort{}, fmt.Errorf("udp source %v", src)
+	if !src.IsValid() {
+		return nil, netip.AddrPort{}, netip.AddrPort{}, fmt.Errorf("udp packet has no source address")
 	}
-	dst, ok := parseOrigDst(oob[:oobn])
+	dst, ok := parseOrigDst(s.oob[:oobn])
 	if !ok {
 		return nil, netip.AddrPort{}, netip.AddrPort{}, fmt.Errorf("udp packet has no IP_ORIGDSTADDR")
 	}
 	s.touchReply(dst)
-	return buf[:n], srcAP, dst, nil
+	return s.buf[:n], src, dst, nil
 }
 
 func (s *TProxyUDPSource) WriteBack(payload []byte, src, dst netip.AddrPort) error {
@@ -198,34 +206,35 @@ func transparentControl(network, address string, c syscall.RawConn) error {
 }
 
 func parseOrigDst(oob []byte) (netip.AddrPort, bool) {
-	msgs, err := unix.ParseSocketControlMessage(oob)
-	if err != nil {
-		return netip.AddrPort{}, false
-	}
-	for _, m := range msgs {
+	// Zero-allocation cmsg walk for 64-bit Linux (amd64/arm64): the header is
+	// size_t len + int32 level + int32 type (16 bytes) and each message is
+	// padded to an 8-byte boundary.
+	const hdrLen = 16
+	for off := 0; off+hdrLen <= len(oob); {
+		cmsgLen := int(binary.NativeEndian.Uint64(oob[off : off+8]))
+		level := int32(binary.NativeEndian.Uint32(oob[off+8 : off+12]))
+		typ := int32(binary.NativeEndian.Uint32(oob[off+12 : off+16]))
+		if cmsgLen < hdrLen || off+cmsgLen > len(oob) {
+			break
+		}
+		data := oob[off+hdrLen : off+cmsgLen]
 		switch {
-		case m.Header.Level == unix.SOL_IP && m.Header.Type == unix.IP_ORIGDSTADDR && len(m.Data) >= 8:
-			port := binary.BigEndian.Uint16(m.Data[2:4])
+		case level == unix.SOL_IP && typ == unix.IP_ORIGDSTADDR && len(data) >= 8:
+			port := binary.BigEndian.Uint16(data[2:4])
 			var a [4]byte
-			copy(a[:], m.Data[4:8])
+			copy(a[:], data[4:8])
 			return netip.AddrPortFrom(netip.AddrFrom4(a), port), true
-		case m.Header.Level == unix.SOL_IPV6 && m.Header.Type == unix.IPV6_ORIGDSTADDR && len(m.Data) >= 24:
-			port := binary.BigEndian.Uint16(m.Data[2:4])
+		case level == unix.SOL_IPV6 && typ == unix.IPV6_ORIGDSTADDR && len(data) >= 24:
+			port := binary.BigEndian.Uint16(data[2:4])
 			var a [16]byte
-			copy(a[:], m.Data[8:24])
+			copy(a[:], data[8:24])
 			return netip.AddrPortFrom(netip.AddrFrom16(a), port), true
 		}
+		next := off + (cmsgLen+7)&^7
+		if next <= off {
+			break
+		}
+		off = next
 	}
 	return netip.AddrPort{}, false
-}
-
-func addrPortOK(a net.Addr) (netip.AddrPort, bool) {
-	switch v := a.(type) {
-	case *net.UDPAddr:
-		return v.AddrPort(), true
-	case *net.TCPAddr:
-		return v.AddrPort(), true
-	}
-	ap, err := netip.ParseAddrPort(a.String())
-	return ap, err == nil
 }
