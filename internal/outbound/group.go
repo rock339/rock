@@ -65,6 +65,54 @@ func (g *Group) Name() string { return g.name }
 
 func (g *Group) Members() []Dialer { return append([]Dialer(nil), g.members...) }
 
+// Health is a snapshot of one member's probe state.
+type Health struct {
+	Alive   bool
+	Known   bool
+	Last    time.Duration
+	History []time.Duration
+	EMA     time.Duration
+	Fails   int
+}
+
+// HealthAt returns the probe state of the member at index.
+func (g *Group) HealthAt(i int) (Health, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if i < 0 || i >= len(g.members) {
+		return Health{}, false
+	}
+	s := g.states[g.members[i]]
+	if s == nil {
+		return Health{}, false
+	}
+	return Health{
+		Alive:   s.alive,
+		Known:   s.known,
+		Last:    s.last,
+		History: append([]time.Duration(nil), s.history...),
+		EMA:     s.ema,
+		Fails:   s.fails,
+	}, true
+}
+
+// SetHealth installs a snapshot taken from a previous generation.
+func (g *Group) SetHealth(i int, h Health) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if i < 0 || i >= len(g.members) {
+		return
+	}
+	g.states[g.members[i]] = &memberState{
+		alive:   h.Alive,
+		known:   h.Known,
+		last:    h.Last,
+		history: append([]time.Duration(nil), h.History...),
+		ema:     h.EMA,
+		fails:   h.Fails,
+	}
+}
+
 func (g *Group) SetTolerance(d time.Duration) {
 	g.mu.Lock()
 	g.tolerance = d

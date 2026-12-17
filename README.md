@@ -166,9 +166,12 @@ sudo systemctl reload rock        # SIGHUP: apply policy, keep listeners
 ```
 
 `reload` rejects `api.listen`, `api.secret`, `api.ui`, `api.config_write`,
-`global.tproxy_port`, `dns.listen` and outbound/group topology changes; those
-need a restart. `rock validate` catches bad rules, DNS upstream URLs and
-missing references before the service is touched.
+`global.tproxy_port`, the interface/`so_mark`/`conn_state_size` globals,
+`dns.listen` and `dns.cache` changes; those need a restart. Outbound, group,
+routing and `dns.upstream` (including `via`) changes are applied in place: the
+new generation replaces the old one atomically and in-flight flows finish on
+the generation they started on. `rock validate` catches bad rules, DNS upstream
+URLs and missing references before the service is touched.
 
 ## Common failures
 

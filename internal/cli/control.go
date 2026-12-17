@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"reflect"
 	"time"
 
 	"github.com/rockproxy/rock/internal/compiler"
@@ -196,13 +195,6 @@ func replaceConfig(path, content string) (string, error) {
 		return backup, err
 	}
 	return backup, nil
-}
-
-// topologyEqual reports whether reload can keep the existing dialer set.
-// Outbound definitions and group membership are baked into proxy.Router, so
-// changing them needs a process restart instead of a silent no-op.
-func topologyEqual(a, b *config.Config) bool {
-	return reflect.DeepEqual(a.Outbounds, b.Outbounds) && reflect.DeepEqual(a.Groups, b.Groups)
 }
 
 // checkDNSUpstreams constructs every configured upstream so a bad scheme or

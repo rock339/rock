@@ -120,7 +120,7 @@ func (s *Server) loadSettings(ctx context.Context) SettingsView {
 	}
 	if len(view.Groups) > 0 && s.opts.Groups != nil && !reflect.DeepEqual(view.Groups, groupsFromConfig(s.opts.Groups())) {
 		view.RestartRequired = append(view.RestartRequired,
-			"outbound groups differ from the running router; restart required")
+			"outbound groups differ from the running router; they apply on the next reload")
 	}
 	return view
 }
@@ -288,7 +288,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		view.Groups = groups
-		restart = append(restart, "outbound groups are applied on the next reload/restart")
+		restart = append(restart, "outbound groups apply on the next reload (POST /api/v1/config/reload or SIGHUP)")
 		changed = append(changed, keyGroups)
 	}
 

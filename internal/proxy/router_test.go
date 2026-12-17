@@ -43,7 +43,7 @@ routing {
 	defer func() { _ = r.Close() }()
 
 	id := art.Outbounds["socks"]
-	if _, ok := r.byID[id]; !ok {
+	if _, ok := r.Current().byID[id]; !ok {
 		t.Fatalf("outbound %q id %d is not registered in byID", "socks", id)
 	}
 	client := netip.MustParseAddrPort("192.168.1.10:33333")

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -512,13 +513,19 @@ func cmdRun(args []string, defaultConfig string) int {
 	}
 
 	var (
-		dp       *dpHandle
-		dh       *dns.Handler
-		dsStatus = "disabled (api-only)"
+		dp        *dpHandle
+		dh        *dns.Handler
+		apiRouter *proxy.Router
+		dsStatus  = "disabled (api-only)"
 	)
 
 	// reload re-reads the config file plus persisted settings overrides.
+	// Serialized: SIGHUP and the API reload endpoint must not publish
+	// generations out of order.
+	var reloadM sync.Mutex
 	reload := func() error {
+		reloadM.Lock()
+		defer reloadM.Unlock()
 		newCfg, newArt, err := loadAndCompileWithStore(ctx, st, *path)
 		if err != nil {
 			return err
@@ -548,11 +555,12 @@ func cmdRun(args []string, defaultConfig string) int {
 			newCfg.DNS.StaleReplyTTL != cfg.DNS.StaleReplyTTL || newCfg.DNS.MaxSize != cfg.DNS.MaxSize {
 			return fmt.Errorf("dns cache settings changes require a restart")
 		}
-		if !topologyEqual(cfg, newCfg) {
-			return fmt.Errorf("outbound or group changes require a restart (proxy.Router is built at startup)")
-		}
 		if dp != nil {
-			if err := dp.Update(ctx, newArt); err != nil {
+			if err := dp.Update(ctx, newCfg, newArt); err != nil {
+				return err
+			}
+		} else if apiRouter != nil {
+			if err := apiRouter.Reload(newCfg, newArt); err != nil {
 				return err
 			}
 		}
@@ -634,6 +642,7 @@ func cmdRun(args []string, defaultConfig string) int {
 				fmt.Fprintln(os.Stderr, "dns via:", err)
 				return 1
 			}
+			apiRouter = r
 			defer func() { _ = r.Close() }()
 			dnsDialers = func(name string) (dns.Dialer, bool) {
 				d, ok := r.Dialer(name)

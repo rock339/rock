@@ -7,6 +7,13 @@ All notable changes to rock are documented here. The project uses
 
 ### Added
 
+- Outbounds: reload now applies outbound and group changes in place. Each
+  configuration generation is an immutable `proxy.Runtime` published with
+  `atomic.Pointer`; flow resolution, group selection and health checks read
+  the current generation without locking. Probe health and the `select`
+  member follow the generation when a group keeps the same members, and a
+  retired generation keeps its dialers open until its flows end (or the 30s
+  grace expires) instead of being cut.
 - Datapath: identical LPM and domain sets are interned at compile time and
   addressed by a fact id (`pkg/ebpfabi.FactID`, `MatchSet.Value[0:4]`).
   `struct route_ctx` caches LPM hits and misses per fact plus the domain

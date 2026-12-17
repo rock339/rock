@@ -532,7 +532,19 @@ Config(Routing) → NormalizedProgram
 4. **预算检查**：匹配集 ≤ `max_match_sets`（默认 1024）、单 LPM 前缀数 ≤ 2,000,000（dae 的 `MAX_LPM_SIZE`，`:75`）、位图宽度 × 域名条目 ≤ 预算；超限直接编译失败并指出第几条规则。
 5. **产物**：`CompiledPolicy{ version, hash, rules[], lpmSets[][], domainBitmaps, slot }`，可序列化，便于 `rock validate --explain` 与 API 展示。
 
-与 dae 的差异：不做 LPM 环形分配（dae 为了复用 map 做了 `(allocStartIdx+idx)%maxEntries` 的重写，`dae:control/routing_matcher_builder.go:775-793`）；rock 直接把 `slot*N+i` 作为索引，简单且无回绕 bug 面。
+与 dae 的差异：不做 LPM 环形分配（dae 为了复用 map 做了 `(allocStartIdx+idx)%maxEntries` 的重写，`dae:control/routing_matcher_builder.go:775-793`）；rock 直接把 `slot*MAX_FACTS+fact` 作为索引，简单且无回绕 bug 面。
+
+#### 3.6.1b 出站运行时换代（v0.1.x）
+
+出站与组从「启动时一次性构建」改为**不可变 Runtime + 原子指针发布**（`internal/proxy/runtime.go`）：
+
+- 一个 Runtime = 一份 `*compiler.Artifact` + `byID/byName` + 组（含探针健康、选中成员）。`Router` 只持 `atomic.Pointer[Runtime]`，`Resolve`/`Dialer`/`Group`/`AllDialers` 每次读当前代，不做锁。
+- reload 顺序：`Prepare` 构建新代（失败则旧代继续服务）→ 写内核非活动 slot → `Publish` 单指针交换 → 重启健康检查 → 刷新 DNS 上游（`via` 立刻指向新代的 dialer）。
+- 健康状态随代际：组名与成员列表（顺序、名字）不变时，按成员下标继承 `alive/known/last/history/ema/fails` 与 `select` 策略的选中成员；成员变了就重置。
+- 旧代优雅退出：每次建立连接在所属代上 `acquire`，连接关闭 `release`；引用归零或宽限期（默认 30s）到期才 `Close` 旧代。v1 的 direct/socks5/ss2022 dialer 的 `Close` 都是空操作，因此「旧连接自然结束」是真实语义，rock 不会主动掐断已建立的 TCP/UDP 流。
+- 已建立流仍读 `conn_state` 的缓存判决，跨代继续用旧 outbound id；只有新流会走新代。
+- 已知窗口：内核 slot 已切换、Runtime 尚未发布之间（微秒级），若内核返回的 outbound id 在新代不存在，`Resolve` 直接报错（fail closed），不会把流量交给错误的 dialer。
+- 未做（明确不假装完成）：不做旧代 TCP 流的主动迁移/重连，不做 `reload.old_flow_policy` 三档语义；UDP relay 的映射表不跨代共享。
 
 #### 3.6.2 域名位图
 

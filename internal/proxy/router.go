@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,33 +15,78 @@ import (
 	"github.com/rockproxy/rock/pkg/ebpfabi"
 )
 
+// DefaultRetireGrace is how long a replaced generation keeps its dialers open
+// for in-flight flows before they are closed unconditionally.
+const DefaultRetireGrace = 30 * time.Second
+
 // DecisionSource reads the authoritative decision the kernel cached for an
 // existing flow. found=false means conn_state has no entry for the tuple.
 type DecisionSource interface {
 	LookupDecision(client, dst netip.AddrPort, proto uint8) (outboundID uint8, mark uint32, found bool, err error)
 }
 
-// Router turns a compiled policy plus the configured dialers into the
-// datapath's userspace resolver.
+// Router publishes immutable outbound generations to the forwarding path.
+// Resolve loads the current generation with one atomic pointer read; a reload
+// builds a replacement off to the side and swaps it in.
 type Router struct {
-	artifact  atomic.Pointer[compiler.Artifact]
-	byID      map[uint8]outbound.Dialer
-	byName    map[string]outbound.Dialer
-	groups    map[string]*outbound.Group
+	current   atomic.Pointer[Runtime]
 	decisions DecisionSource
+	grace     time.Duration
+
+	reloadMu sync.Mutex
+	mark     uint32
 }
 
 // BuildRouter constructs dialers from the config. It performs no network I/O.
 func BuildRouter(cfg *config.Config, art *compiler.Artifact, mark uint32) (*Router, error) {
-	r := &Router{
-		byID:   map[uint8]outbound.Dialer{},
-		byName: map[string]outbound.Dialer{},
-		groups: map[string]*outbound.Group{},
+	r := &Router{grace: DefaultRetireGrace, mark: mark}
+	rt, err := buildRuntime(cfg, art, mark, nil)
+	if err != nil {
+		return nil, err
 	}
-	r.artifact.Store(art)
+	r.current.Store(rt)
+	return r, nil
+}
+
+// Current returns the published generation.
+func (r *Router) Current() *Runtime { return r.current.Load() }
+
+// Prepare builds the next generation without publishing it. Health, selected
+// member and tolerance of unchanged groups are carried over from the current
+// generation so the probe history survives a reload.
+func (r *Router) Prepare(cfg *config.Config, art *compiler.Artifact) (*Runtime, error) {
+	r.reloadMu.Lock()
+	defer r.reloadMu.Unlock()
+	return buildRuntime(cfg, art, r.mark, r.current.Load())
+}
+
+// Publish swaps in a prepared generation and retires the previous one.
+func (r *Router) Publish(next *Runtime) {
+	old := r.current.Swap(next)
+	if old != nil && old != next {
+		old.Drain(r.grace)
+	}
+}
+
+// SetRetireGrace overrides how long retired generations stay open.
+func (r *Router) SetRetireGrace(d time.Duration) { r.grace = d }
+
+// Reload is Prepare plus Publish. On error the current generation keeps
+// serving.
+func (r *Router) Reload(cfg *config.Config, art *compiler.Artifact) error {
+	next, err := r.Prepare(cfg, art)
+	if err != nil {
+		return err
+	}
+	r.Publish(next)
+	return nil
+}
+
+func buildRuntime(cfg *config.Config, art *compiler.Artifact, mark uint32, prev *Runtime) (*Runtime, error) {
+	rt := newRuntime(art)
 	direct := outbound.NewDirect(mark)
-	r.byName["direct"] = direct
-	r.byID[ebpfabi.OutboundDirect] = direct
+	rt.byName["direct"] = direct
+	rt.byID[ebpfabi.OutboundDirect] = direct
 
 	links := map[string]string{}
 	for _, o := range cfg.Outbounds {
@@ -56,37 +102,72 @@ func BuildRouter(cfg *config.Config, art *compiler.Artifact, mark uint32) (*Rout
 	for _, name := range names {
 		d, err := outbound.FromURL(links[name], outbound.Options{Mark: mark})
 		if err != nil {
+			rt.close()
 			return nil, fmt.Errorf("outbound %q: %w", name, err)
 		}
-		r.byName[name] = d
+		rt.byName[name] = d
 		if id, ok := art.Outbounds[name]; ok {
-			r.byID[id] = d
+			rt.byID[id] = d
 		}
 	}
 	for _, g := range cfg.Groups {
 		var members []outbound.Dialer
 		for _, m := range g.Members {
 			if m == "block" {
+				rt.close()
 				return nil, fmt.Errorf("group %q: block cannot be a member", g.Name)
 			}
-			d, ok := r.byName[m]
+			d, ok := rt.byName[m]
 			if !ok {
+				rt.close()
 				return nil, fmt.Errorf("group %q: member %q is not a dialer", g.Name, m)
 			}
 			members = append(members, d)
 		}
 		grp, err := outbound.NewGroup(g.Name, g.Policy, members, 0)
 		if err != nil {
+			rt.close()
 			return nil, err
 		}
 		grp.SetTolerance(cfg.Global.CheckTolerance)
-		r.groups[g.Name] = grp
-		r.byName[g.Name] = grp
+		rt.members[g.Name] = append([]string(nil), g.Members...)
+		if prev != nil {
+			carryGroupState(prev, grp, g)
+		}
+		rt.groups[g.Name] = grp
+		rt.byName[g.Name] = grp
 		if id, ok := art.Outbounds[g.Name]; ok {
-			r.byID[id] = grp
+			rt.byID[id] = grp
 		}
 	}
-	return r, nil
+	return rt, nil
+}
+
+// carryGroupState moves probe health and the selected member to the next
+// generation when a group kept the same configured member list in the same
+// order.
+func carryGroupState(prev *Runtime, next *outbound.Group, g config.Group) {
+	old, ok := prev.groups[g.Name]
+	if !ok {
+		return
+	}
+	oldMembers := prev.members[g.Name]
+	if len(oldMembers) != len(g.Members) {
+		return
+	}
+	for i := range g.Members {
+		if oldMembers[i] != g.Members[i] {
+			return
+		}
+	}
+	for i := range g.Members {
+		if h, ok := old.HealthAt(i); ok {
+			next.SetHealth(i, h)
+		}
+	}
+	if sel := old.Selected(); sel >= 0 && sel < len(g.Members) {
+		_ = next.SetSelected(sel)
+	}
 }
 
 // SetDecisionSource attaches the datapath connection table. In production it
@@ -101,8 +182,8 @@ func (r *Router) Resolve(client, dst netip.AddrPort, proto uint8) (outbound.Dial
 	if !client.IsValid() || !dst.IsValid() {
 		return nil, "", fmt.Errorf("flow addresses must be valid")
 	}
-	a := r.artifact.Load()
-	if a == nil {
+	rt := r.current.Load()
+	if rt == nil || rt.Artifact == nil {
 		return nil, "", fmt.Errorf("router has no policy")
 	}
 
@@ -115,7 +196,7 @@ func (r *Router) Resolve(client, dst netip.AddrPort, proto uint8) (outbound.Dial
 		if found {
 			outboundID = id
 		} else {
-			res := r.evaluatePacket(a, client, dst, proto)
+			res := r.evaluatePacket(rt.Artifact, client, dst, proto)
 			if res.Unknown {
 				return nil, "", fmt.Errorf("no kernel routing state for %s -> %s: %s", client, dst, res.Reason)
 			}
@@ -125,7 +206,7 @@ func (r *Router) Resolve(client, dst netip.AddrPort, proto uint8) (outbound.Dial
 			outboundID = res.Outbound
 		}
 	} else {
-		res := r.evaluatePacket(a, client, dst, proto)
+		res := r.evaluatePacket(rt.Artifact, client, dst, proto)
 		if res.Unknown {
 			return nil, "", fmt.Errorf("cannot resolve %s -> %s: %s", client, dst, res.Reason)
 		}
@@ -138,8 +219,8 @@ func (r *Router) Resolve(client, dst netip.AddrPort, proto uint8) (outbound.Dial
 	if outboundID == ebpfabi.OutboundBlock {
 		return nil, "", fmt.Errorf("blocked by routing")
 	}
-	d, ok := r.byID[outboundID]
-	if !ok || d == nil {
+	d, ok := rt.Session(outboundID)
+	if !ok {
 		return nil, "", fmt.Errorf("outbound id %d is not a dialer (direct flows stay in the kernel)", outboundID)
 	}
 	return d, dst.String(), nil
@@ -160,20 +241,25 @@ func (r *Router) evaluatePacket(a *compiler.Artifact, client, dst netip.AddrPort
 	return policy.Evaluate(a, p)
 }
 
-// SetArtifact swaps the policy for new flows.
-func (r *Router) SetArtifact(a *compiler.Artifact) { r.artifact.Store(a) }
-
-// Report fans a probe result out to every group containing d.
+// Report fans a probe result out to every group of the current generation.
 func (r *Router) Report(d outbound.Dialer, ok bool, latency time.Duration) {
-	for _, g := range r.groups {
+	rt := r.current.Load()
+	if rt == nil {
+		return
+	}
+	for _, g := range rt.groups {
 		g.Report(d, ok, latency)
 	}
 }
 
 // AllDialers returns the unique members the checker should probe.
 func (r *Router) AllDialers() []outbound.Dialer {
+	rt := r.current.Load()
+	if rt == nil {
+		return nil
+	}
 	var all []outbound.Dialer
-	for _, d := range r.byName {
+	for _, d := range rt.byName {
 		if g, ok := d.(*outbound.Group); ok {
 			all = append(all, g.Members()...)
 			continue
@@ -185,20 +271,37 @@ func (r *Router) AllDialers() []outbound.Dialer {
 
 // Group returns a group by name for runtime selection.
 func (r *Router) Group(name string) (*outbound.Group, bool) {
-	g, ok := r.groups[name]
+	rt := r.current.Load()
+	if rt == nil {
+		return nil, false
+	}
+	g, ok := rt.groups[name]
 	return g, ok
 }
 
 // Dialer returns a configured outbound or group by name. DNS upstreams use it
 // to dial through `via`.
 func (r *Router) Dialer(name string) (outbound.Dialer, bool) {
-	d, ok := r.byName[name]
-	return d, ok
+	rt := r.current.Load()
+	if rt == nil {
+		return nil, false
+	}
+	return rt.Dialer(name)
 }
 
+// DialerLookup adapts Dialer to the DNS handler hook.
+func (r *Router) DialerLookup() func(string) (outbound.Dialer, bool) {
+	return r.Dialer
+}
+
+// Close closes the current generation immediately.
 func (r *Router) Close() error {
+	rt := r.current.Swap(nil)
+	if rt == nil {
+		return nil
+	}
 	var first error
-	for _, d := range r.byName {
+	for _, d := range rt.byName {
 		if err := d.Close(); err != nil && first == nil {
 			first = err
 		}

@@ -36,6 +36,8 @@ type dpHandle struct {
 	cancel        context.CancelFunc
 	closeFn       func()
 	checkerCancel context.CancelFunc
+	baseCtx       context.Context
+	logf          func(format string, args ...any)
 	Status        string
 }
 
@@ -53,7 +55,7 @@ func startDataplane(ctx context.Context, cfg *config.Config, art *compiler.Artif
 	if err := setup.Up(); err != nil {
 		return nil, fmt.Errorf("network namespace: %w", err)
 	}
-	h := &dpHandle{Setup: setup}
+	h := &dpHandle{Setup: setup, baseCtx: ctx, logf: logf}
 	cleanup := func() {
 		if h.Relay != nil {
 			h.Relay.Close()
@@ -61,11 +63,14 @@ func startDataplane(ctx context.Context, cfg *config.Config, art *compiler.Artif
 		if h.Listeners != nil {
 			h.Listeners.Close()
 		}
-		if h.Backend != nil {
-			_ = h.Backend.Close()
-		}
 		if h.checkerCancel != nil {
 			h.checkerCancel()
+		}
+		if h.Router != nil {
+			_ = h.Router.Close()
+		}
+		if h.Backend != nil {
+			_ = h.Backend.Close()
 		}
 		if h.cancel != nil {
 			h.cancel()
@@ -216,11 +221,19 @@ func startDataplane(ctx context.Context, cfg *config.Config, art *compiler.Artif
 	return h, nil
 }
 
-func (h *dpHandle) Update(ctx context.Context, a *compiler.Artifact) error {
-	if _, err := h.Manager.Apply(ctx, a); err != nil {
+func (h *dpHandle) Update(ctx context.Context, cfg *config.Config, a *compiler.Artifact) error {
+	// Build the next outbound generation first: a bad outbound or group must
+	// leave both the datapath and the router untouched.
+	next, err := h.Router.Prepare(cfg, a)
+	if err != nil {
 		return err
 	}
-	h.Router.SetArtifact(a)
+	if _, err := h.Manager.Apply(ctx, a); err != nil {
+		next.Drain(0) // never published, no flow can hold a reference
+		return err
+	}
+	h.Router.Publish(next)
+	h.restartChecker(cfg)
 	if h.DNS != nil {
 		if m, err := domain.Build(a.Domains); err == nil {
 			h.DNS.SetMatcher(m)
@@ -228,4 +241,22 @@ func (h *dpHandle) Update(ctx context.Context, a *compiler.Artifact) error {
 		}
 	}
 	return nil
+}
+
+// restartChecker re-probes the dialers of the new generation, so added or
+// removed members start or stop being checked after a reload.
+func (h *dpHandle) restartChecker(cfg *config.Config) {
+	if h.checkerCancel != nil {
+		h.checkerCancel()
+	}
+	ctx, cancel := context.WithCancel(h.baseCtx)
+	h.checkerCancel = cancel
+	checker := &outbound.Checker{
+		Interval: cfg.Global.CheckInterval,
+		TCPURLs:  cfg.Global.TCPCheckURL,
+		UDPDNS:   cfg.Global.UDPCheckDNS,
+		Method:   cfg.Global.TCPCheckHTTPMethod,
+		Log:      h.logf,
+	}
+	go checker.Run(ctx, h.Router.AllDialers(), h.Router.Report)
 }

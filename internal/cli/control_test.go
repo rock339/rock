@@ -92,29 +92,6 @@ func TestApplyStoredOverrides(t *testing.T) {
 	}
 }
 
-func TestTopologyEqual(t *testing.T) {
-	a := &config.Config{
-		Outbounds: []config.Outbound{{Name: "n1", Link: "socks5://127.0.0.1:1080"}},
-		Groups:    []config.Group{{Name: "g", Members: []string{"n1"}, Policy: "select"}},
-	}
-	b := &config.Config{
-		Outbounds: []config.Outbound{{Name: "n1", Link: "socks5://127.0.0.1:1080"}},
-		Groups:    []config.Group{{Name: "g", Members: []string{"n1"}, Policy: "select"}},
-	}
-	if !topologyEqual(a, b) {
-		t.Fatal("identical topology reported different")
-	}
-	b.Groups[0].Policy = "min"
-	if topologyEqual(a, b) {
-		t.Fatal("group change not detected")
-	}
-	b.Groups[0].Policy = "select"
-	b.Outbounds[0].Link = "socks5://127.0.0.1:1081"
-	if topologyEqual(a, b) {
-		t.Fatal("outbound change not detected")
-	}
-}
-
 func TestLoadAndCompileWithStore(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "rock.conf")
