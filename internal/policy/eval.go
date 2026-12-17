@@ -92,20 +92,7 @@ func EvaluateNamed(a *compiler.Artifact, p Packet) Result {
 	if !r.Matched {
 		return r
 	}
-	for name, id := range a.Outbounds {
-		if id == r.Outbound {
-			r.OutboundName = name
-			break
-		}
-	}
-	if r.OutboundName == "" {
-		switch r.Outbound {
-		case ebpfabi.OutboundDirect:
-			r.OutboundName = "direct"
-		case ebpfabi.OutboundBlock:
-			r.OutboundName = "block"
-		}
-	}
+	r.OutboundName = compiler.OutboundName(a, r.Outbound)
 	return r
 }
 

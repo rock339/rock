@@ -185,7 +185,13 @@ func startDataplane(ctx context.Context, cfg *config.Config, art *compiler.Artif
 	}); ok {
 		projector = p
 	}
-	dh, err := newDNSHandler(cfg, art, projector, logf)
+	dh, err := newDNSHandler(cfg, art, projector, logf, func(name string) (dns.Dialer, bool) {
+		d, ok := router.Dialer(name)
+		if !ok || d == nil {
+			return nil, false
+		}
+		return d, true
+	})
 	if err != nil {
 		return fail(err)
 	}

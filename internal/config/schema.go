@@ -42,6 +42,13 @@ type DNS struct {
 	Mode             string
 	Listen           string
 	Upstreams        map[string]string
+	// UpstreamVia maps an upstream name to the outbound or group its queries
+	// must be dialed through (dns.upstream.<name>.via).
+	UpstreamVia map[string]string
+	// Bootstrap is the direct resolver used for upstream host names. It is
+	// always queried without an outbound, so a proxied upstream cannot recurse
+	// through rock's own DNS path.
+	Bootstrap        string
 	RequestRules     []Rule
 	RequestFallback  string
 	ResponseRules    []Rule
@@ -212,7 +219,7 @@ func decodeGlobal(b *Block, cfg *Config) error {
 }
 
 func decodeDNS(b *Block, cfg *Config, files []*File) error {
-	if err := b.allow("mode", "listen", "upstream", "routing", "cache", "fakeip"); err != nil {
+	if err := b.allow("mode", "listen", "upstream", "bootstrap", "routing", "cache", "fakeip"); err != nil {
 		return err
 	}
 	var err error
@@ -222,13 +229,37 @@ func decodeDNS(b *Block, cfg *Config, files []*File) error {
 	if cfg.DNS.Listen, err = b.str("listen", cfg.DNS.Listen); err != nil {
 		return err
 	}
+	if cfg.DNS.Bootstrap, err = b.str("bootstrap", cfg.DNS.Bootstrap); err != nil {
+		return err
+	}
 	if ub, ok := b.block("upstream"); ok {
 		cfg.DNS.Upstreams = map[string]string{}
+		cfg.DNS.UpstreamVia = map[string]string{}
 		for _, e := range ub.Entries {
-			if e.Rule != nil || e.Block != nil || len(e.Values) == 0 {
-				return fmt.Errorf("dns.upstream.%s: expected a single URL", e.Key)
+			if e.Block != nil {
+				url, via, err := decodeUpstreamBlock(e)
+				if err != nil {
+					return err
+				}
+				cfg.DNS.Upstreams[e.Key] = url
+				if via != "" {
+					cfg.DNS.UpstreamVia[e.Key] = via
+				}
+				continue
 			}
-			cfg.DNS.Upstreams[e.Key] = e.Values[0].Text
+			if e.Rule != nil || len(e.Values) == 0 {
+				return fmt.Errorf("dns.upstream.%s: expected a single URL or a { url: ... } block", e.Key)
+			}
+			switch {
+			case len(e.Values) == 1:
+				cfg.DNS.Upstreams[e.Key] = e.Values[0].Text
+			case len(e.Values) == 3 && strings.EqualFold(e.Values[1].Text, "via"):
+				// Terse form: 'tls://dns.google:853' via proxy
+				cfg.DNS.Upstreams[e.Key] = e.Values[0].Text
+				cfg.DNS.UpstreamVia[e.Key] = e.Values[2].Text
+			default:
+				return fmt.Errorf("dns.upstream.%s: expected 'url', 'url' via <outbound> or a { url: ...; via: ... } block", e.Key)
+			}
 		}
 	}
 	if rb, ok := b.block("routing"); ok {
@@ -265,6 +296,27 @@ func decodeDNS(b *Block, cfg *Config, files []*File) error {
 		}
 	}
 	return nil
+}
+
+// decodeUpstreamBlock reads the long form of one dns.upstream entry:
+//
+//	upstream {
+//	  secure {
+//	    url: 'tls://dns.google:853'
+//	    via: proxy
+//	  }
+//	}
+func decodeUpstreamBlock(e Entry) (string, string, error) {
+	b := e.Block
+	if err := b.allow("url", "via"); err != nil {
+		return "", "", err
+	}
+	urlv, ok := b.value("url")
+	if !ok {
+		return "", "", fmt.Errorf("dns.upstream.%s: url is required in the block form", e.Key)
+	}
+	via, _ := b.str("via", "")
+	return urlv.Text, via, nil
 }
 
 func decodeDNSRouting(b *Block) ([]Rule, string, error) {

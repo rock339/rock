@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -57,6 +58,13 @@ func applyStoredOverrides(ctx context.Context, st *store.Store, cfg *config.Conf
 		}
 		if len(ups) > 0 {
 			cfg.DNS.Upstreams = ups
+			// Settings replace URLs, not the `via` wiring: keep only the
+			// definitions whose upstream still exists.
+			for name := range cfg.DNS.UpstreamVia {
+				if _, ok := ups[name]; !ok {
+					delete(cfg.DNS.UpstreamVia, name)
+				}
+			}
 			changed = true
 		}
 	}
@@ -198,10 +206,28 @@ func topologyEqual(a, b *config.Config) bool {
 }
 
 // checkDNSUpstreams constructs every configured upstream so a bad scheme or
-// malformed URL fails at validate time instead of the first query.
+// malformed URL fails at validate time instead of the first query. A `via`
+// upstream is built against a stub dialer: nothing is dialed here.
 func checkDNSUpstreams(cfg *config.Config) error {
+	var boot *dns.Bootstrap
+	if cfg.DNS.Bootstrap != "" {
+		b, err := dns.NewBootstrap(cfg.DNS.Bootstrap, cfg.Global.SoMark)
+		if err != nil {
+			return err
+		}
+		boot = b
+	}
 	for name, raw := range cfg.DNS.Upstreams {
-		up, err := dns.NewUpstream(name, raw, dns.WithMark(cfg.Global.SoMark))
+		opts := []dns.UpstreamOption{dns.WithMark(cfg.Global.SoMark)}
+		if boot != nil {
+			opts = append(opts, dns.WithBootstrap(boot))
+		}
+		if via := cfg.DNS.UpstreamVia[name]; via != "" {
+			opts = append(opts, dns.WithVia(dns.DialerFunc(func(context.Context, string, string) (net.Conn, error) {
+				return nil, fmt.Errorf("dns upstream %q: via %q is not dialed during validation", name, via)
+			})))
+		}
+		up, err := dns.NewUpstream(name, raw, opts...)
 		if err != nil {
 			return err
 		}

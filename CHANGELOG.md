@@ -3,6 +3,25 @@
 All notable changes to rock are documented here. The project uses
 `MAJOR.MINOR.PATCH` with a `-N` Debian revision.
 
+## [Unreleased]
+
+### Added
+
+- DNS: `dns.upstream.<name>.via` sends DoT/DoH (`tcp://`, `tls://`, `https://`)
+  through a configured outbound or group, and `dns.bootstrap` is the direct,
+  IP-literal resolver used for proxied upstream host names. `rock validate`
+  rejects `via` on UDP upstreams, undefined outbounds, a bootstrap that is not
+  direct, and any upstream or bootstrap server that points at `dns.listen`
+  (self-query loop). `rock dns query` and `rock run --api-only` build the
+  outbound router needed by `via`.
+- Example config `examples/dns-via.conf`.
+
+### Fixed
+
+- `policy.EvaluateNamed` resolved outbound id 0 to `direct` or `must_direct`
+  depending on map iteration order, which made `rock trace` and
+  `POST /api/v1/routing/trace` flaky.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

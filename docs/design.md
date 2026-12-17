@@ -633,10 +633,14 @@ dns {
 
 ```
 dns {
+  bootstrap: 'udp://223.5.5.5'      # 直连解析上游域名，必须 IP 字面量
   upstream {
     alidns: 'udp://223.5.5.5:53'
     googledns: 'tls://dns.google:853'
-    proxy_doh: 'https://dns.google/dns-query' via group(proxy)
+    proxy_doh {
+      url: 'https://dns.google/dns-query'
+      via: proxy                     # 出站或组名
+    }
   }
   routing {
     request {
@@ -653,7 +657,15 @@ dns {
 }
 ```
 
-`via group(proxy)` 是 rock 的扩展：DNS 查询经该组的 dialer 发出（DoH/DoT over proxy），用于污染环境。实现上 `upstream` 增加可选的 `via` 字段，解析时校验组存在。
+`via` 是 rock 的扩展：DNS 查询经该出站/组的 dialer 发出（DoT/DoH over SOCKS5 / SS2022），用于污染环境。实现约束（`internal/config/dns_validate.go`、`internal/dns/upstream.go`）：
+
+- 只有流式上游可代理：`tcp://`、`tls://`、`https://`。`udp://` 需要 SOCKS5 UDP ASSOCIATE，v1 不做，直接在校验期拒绝。
+- `via` 必须指向已定义的 `outbound` 或 `group`；`direct`/`block`/`asis` 不是出站，报错。
+- 上游主机是域名时必须配 `dns.bootstrap`，且 bootstrap 必须是 IP 字面量的 `udp://` 或 `tcp://`。bootstrap 查询永远直连（带 `so_mark` 绕开数据面），因此「解析代理上游的域名」不会反过来依赖 rock 自己的 DNS。
+- 校验期检测自指：上游或 bootstrap 的地址等于 `dns.listen`（含 `0.0.0.0`/`::` 通配对环回上游的情况）就拒绝，避免 rock 查询自己。
+- 走代理时上游域名由 bootstrap 解析成 IP 再交给出站，`tls` 的 SNI 仍是原域名。
+
+简写形式也接受：`proxy_doh: 'https://dns.google/dns-query' via proxy`。
 
 #### 3.7.6 缓存与 TTL
 

@@ -189,6 +189,13 @@ func (r *Router) Group(name string) (*outbound.Group, bool) {
 	return g, ok
 }
 
+// Dialer returns a configured outbound or group by name. DNS upstreams use it
+// to dial through `via`.
+func (r *Router) Dialer(name string) (outbound.Dialer, bool) {
+	d, ok := r.byName[name]
+	return d, ok
+}
+
 func (r *Router) Close() error {
 	var first error
 	for _, d := range r.byName {

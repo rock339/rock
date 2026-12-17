@@ -126,8 +126,15 @@ outbound {
 }
 
 dns {
+  # Optional: the direct resolver used for proxied upstream host names.
+  bootstrap: 'udp://223.5.5.5'
   upstream {
     cloudflare: 'tls://1.1.1.1:853'
+    # DoT/DoH can be dialed through an outbound (via: <outbound or group>).
+    secure {
+      url: 'tls://dns.google:853'
+      via: proxy
+    }
   }
   routing {
     request {

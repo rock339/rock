@@ -30,6 +30,7 @@ import (
 	"github.com/rockproxy/rock/internal/domain"
 	"github.com/rockproxy/rock/internal/outbound"
 	"github.com/rockproxy/rock/internal/policy"
+	"github.com/rockproxy/rock/internal/proxy"
 	"github.com/rockproxy/rock/pkg/ebpfabi"
 )
 
@@ -367,7 +368,7 @@ func cmdDNS(args []string) int {
 		fmt.Fprintln(os.Stderr, "dns query: -c and --name are required")
 		return 2
 	}
-	cfg, _, err := loadAndCompile(*path)
+	cfg, art, err := loadAndCompile(*path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "invalid config:", err)
 		return 1
@@ -399,10 +400,13 @@ func cmdDNS(args []string) int {
 		fmt.Fprintf(os.Stderr, "upstream %q is not defined (asis is only valid inside the relay)\n", pick)
 		return 1
 	}
-	up, err := dns.NewUpstream(pick, raw, dns.WithMark(cfg.Global.SoMark))
+	up, closeUp, err := dialUpstream(cfg, art, pick, raw)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
+	}
+	if closeUp != nil {
+		defer closeUp()
 	}
 	q := new(mdns.Msg)
 	q.SetQuestion(mdns.Fqdn(*name), qtype)
@@ -618,7 +622,26 @@ func cmdRun(args []string, defaultConfig string) int {
 	log.SetOutput(io.MultiWriter(os.Stderr, srv.Logs()))
 
 	if *apiOnly {
-		dh, err = newDNSHandler(cfg, art, nil, logf)
+		var dnsDialers func(string) (dns.Dialer, bool)
+		if len(cfg.DNS.UpstreamVia) > 0 {
+			// The control-plane-only mode has no datapath, but a `via`
+			// upstream still needs the configured dialers. Building the router
+			// performs no network I/O.
+			r, err := proxy.BuildRouter(cfg, art, cfg.Global.SoMark)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "dns via:", err)
+				return 1
+			}
+			defer func() { _ = r.Close() }()
+			dnsDialers = func(name string) (dns.Dialer, bool) {
+				d, ok := r.Dialer(name)
+				if !ok || d == nil {
+					return nil, false
+				}
+				return d, true
+			}
+		}
+		dh, err = newDNSHandler(cfg, art, nil, logf, dnsDialers)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "dns:", err)
 			return 1

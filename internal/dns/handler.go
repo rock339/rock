@@ -31,13 +31,26 @@ type Handler struct {
 	Log        func(format string, args ...any)
 	Now        func() time.Time
 
+	// DialerFor resolves a `via` outbound name (proxy.Router in production).
+	DialerFor func(name string) (Dialer, bool)
+	// Bootstrap is the direct resolver used for proxied upstream host names.
+	Bootstrap *Bootstrap
+
 	// OnQuery receives one record per client query (cache hits included).
 	OnQuery func(QueryEvent)
 
-	upstreamMu sync.RWMutex
-	routingMu  sync.RWMutex
-	inflight   sync.Map
-	matcherMu  sync.RWMutex
+	upstreamMu  sync.RWMutex
+	upstreamVia map[string]string
+	routingMu   sync.RWMutex
+	inflight    sync.Map
+	matcherMu   sync.RWMutex
+}
+
+// UpstreamSpec is one configured DNS server and the outbound it dials through.
+type UpstreamSpec struct {
+	Name string
+	URL  string
+	Via  string
 }
 
 // CurrentRouting returns the routing table under the reload lock.
@@ -86,26 +99,65 @@ func (h *Handler) lookupUpstream(name string) Upstream {
 
 // SetUpstreams replaces the upstream set at runtime. Existing names keep
 // serving during the swap; failed construction leaves the old set intact.
+// `via` definitions survive for names that are still present.
 func (h *Handler) SetUpstreams(raw map[string]string) error {
-	next := make(map[string]Upstream, len(raw))
+	specs := make([]UpstreamSpec, 0, len(raw))
 	for name, url := range raw {
-		up, err := NewUpstream(name, url, WithMark(h.Mark))
+		specs = append(specs, UpstreamSpec{Name: name, URL: url, Via: h.upstreamViaFor(name)})
+	}
+	return h.SetUpstreamSpecs(specs)
+}
+
+// SetUpstreamSpecs replaces the upstream set including per-upstream outbounds.
+func (h *Handler) SetUpstreamSpecs(specs []UpstreamSpec) error {
+	next := make(map[string]Upstream, len(specs))
+	via := make(map[string]string, len(specs))
+	for _, s := range specs {
+		up, err := h.buildUpstream(s)
 		if err != nil {
 			for _, u := range next {
 				_ = u.Close()
 			}
 			return err
 		}
-		next[name] = up
+		next[s.Name] = up
+		if s.Via != "" {
+			via[s.Name] = s.Via
+		}
 	}
 	h.upstreamMu.Lock()
 	old := h.Upstreams
 	h.Upstreams = next
+	h.upstreamVia = via
 	h.upstreamMu.Unlock()
 	for _, u := range old {
 		_ = u.Close()
 	}
 	return nil
+}
+
+func (h *Handler) upstreamViaFor(name string) string {
+	h.upstreamMu.RLock()
+	defer h.upstreamMu.RUnlock()
+	return h.upstreamVia[name]
+}
+
+func (h *Handler) buildUpstream(s UpstreamSpec) (Upstream, error) {
+	opts := []UpstreamOption{WithMark(h.Mark)}
+	if h.Bootstrap != nil {
+		opts = append(opts, WithBootstrap(h.Bootstrap))
+	}
+	if s.Via != "" {
+		if h.DialerFor == nil {
+			return nil, fmt.Errorf("dns upstream %q: via %q needs a running outbound router", s.Name, s.Via)
+		}
+		d, ok := h.DialerFor(s.Via)
+		if !ok || d == nil {
+			return nil, fmt.Errorf("dns upstream %q: via %q is not a running outbound", s.Name, s.Via)
+		}
+		opts = append(opts, WithVia(d))
+	}
+	return NewUpstream(s.Name, s.URL, opts...)
 }
 
 // UpstreamSnapshot returns the current upstream names.
