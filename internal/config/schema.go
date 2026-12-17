@@ -39,9 +39,9 @@ type Global struct {
 }
 
 type DNS struct {
-	Mode             string
-	Listen           string
-	Upstreams        map[string]string
+	Mode      string
+	Listen    string
+	Upstreams map[string]string
 	// UpstreamVia maps an upstream name to the outbound or group its queries
 	// must be dialed through (dns.upstream.<name>.via).
 	UpstreamVia map[string]string
