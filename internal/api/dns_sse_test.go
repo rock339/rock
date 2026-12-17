@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,4 +199,61 @@ func TestLogsSSE(t *testing.T) {
 	if !strings.Contains(got, `"level":"warn"`) {
 		t.Fatalf("logs = %s", got)
 	}
+}
+
+// TestHubUnsubscribeDuringPublish exercises the race between a subscriber
+// cancelling and a publisher fanning out. It used to panic with "send on
+// closed channel"; it must now complete without panicking.
+func TestHubUnsubscribeDuringPublish(t *testing.T) {
+	t.Run("bus", func(t *testing.T) {
+		for i := 0; i < 200; i++ {
+			b := NewBus()
+			ch, cancel := b.Subscribe()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 50; j++ {
+					b.Publish("x", nil)
+				}
+			}()
+			go func() { defer wg.Done(); cancel() }()
+			wg.Wait()
+			_ = ch
+		}
+	})
+	t.Run("logs", func(t *testing.T) {
+		for i := 0; i < 200; i++ {
+			l := NewLogHub(8)
+			_, ch, cancel := l.Subscribe()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 50; j++ {
+					l.Add("info", "line")
+				}
+			}()
+			go func() { defer wg.Done(); cancel() }()
+			wg.Wait()
+			_ = ch
+		}
+	})
+	t.Run("dns", func(t *testing.T) {
+		for i := 0; i < 200; i++ {
+			l := NewDNSLog(8)
+			ch, cancel := l.Subscribe()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 50; j++ {
+					l.Add(dns.QueryEvent{Name: "example.com"})
+				}
+			}()
+			go func() { defer wg.Done(); cancel() }()
+			wg.Wait()
+			_ = ch
+		}
+	})
 }

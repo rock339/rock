@@ -78,15 +78,19 @@ func (s *SOCKS5) NewPacketConn(ctx context.Context) (PacketConn, error) {
 			relay = net.JoinHostPort(host, p)
 		}
 	}
-	udpAddr, err := net.ResolveUDPAddr("udp", relay)
+	// Dial through the configured dialer so SO_MARK is applied to the UDP
+	// socket too; an unmarked socket would be routed back into rock's own
+	// WAN egress hook.
+	udpConn, err := s.dialer.DialContext(ctx, "udp", relay)
 	if err != nil {
 		ctrl.Close()
 		return nil, fmt.Errorf("socks5 udp relay %q: %w", relay, err)
 	}
-	udp, err := net.DialUDP("udp", nil, udpAddr)
-	if err != nil {
+	udp, ok := udpConn.(*net.UDPConn)
+	if !ok {
+		udpConn.Close()
 		ctrl.Close()
-		return nil, err
+		return nil, fmt.Errorf("socks5 udp relay %q: not a UDP connection", relay)
 	}
 	return &socks5PacketConn{ctrl: ctrl, conn: udp}, nil
 }

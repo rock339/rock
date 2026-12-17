@@ -11,11 +11,12 @@ import (
 // paths (marks, sniffed re-routing).
 type Direct struct {
 	name   string
+	mark   uint32
 	dialer *net.Dialer
 }
 
 func NewDirect(mark uint32) *Direct {
-	return &Direct{name: "direct", dialer: baseDialer(mark)}
+	return &Direct{name: "direct", mark: mark, dialer: baseDialer(mark)}
 }
 
 func (d *Direct) Name() string { return d.name }
@@ -25,11 +26,12 @@ func (d *Direct) DialContext(ctx context.Context, network, addr string) (net.Con
 }
 
 func (d *Direct) NewPacketConn(ctx context.Context) (PacketConn, error) {
-	c, err := net.ListenUDP("udp", nil)
+	lc := net.ListenConfig{Control: markControl(d.mark)}
+	pc, err := lc.ListenPacket(ctx, "udp", ":0")
 	if err != nil {
 		return nil, err
 	}
-	return &directPacketConn{conn: c}, nil
+	return &directPacketConn{conn: pc.(*net.UDPConn)}, nil
 }
 
 func (d *Direct) Close() error { return nil }

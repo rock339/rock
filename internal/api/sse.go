@@ -56,10 +56,13 @@ func (b *Bus) Subscribe() (<-chan Event, func()) {
 	}
 	ch := make(chan Event, 64)
 	b.subs[id] = ch
+	// The channel is deliberately never closed: Publish snapshots subscribers
+	// under the lock and sends after unlocking, so closing here would race with
+	// an in-flight send and panic. Subscribers stop listening when their
+	// request context is done, and the buffered channel is then collected.
 	return ch, func() {
 		b.mu.Lock()
 		delete(b.subs, id)
-		close(ch)
 		b.mu.Unlock()
 	}
 }
@@ -150,10 +153,10 @@ func (l *LogHub) Subscribe() ([]LogEntry, <-chan LogEntry, func()) {
 	l.subs[id] = ch
 	recent := make([]LogEntry, len(l.ring))
 	copy(recent, l.ring)
+	// Never close ch; see Bus.Subscribe for why.
 	return recent, ch, func() {
 		l.mu.Lock()
 		delete(l.subs, id)
-		close(ch)
 		l.mu.Unlock()
 	}
 }
@@ -211,10 +214,10 @@ func (l *DNSLog) Subscribe() (<-chan dns.QueryEvent, func()) {
 	id := l.next
 	ch := make(chan dns.QueryEvent, 64)
 	l.subs[id] = ch
+	// Never close ch; see Bus.Subscribe for why.
 	return ch, func() {
 		l.mu.Lock()
 		delete(l.subs, id)
-		close(ch)
 		l.mu.Unlock()
 	}
 }

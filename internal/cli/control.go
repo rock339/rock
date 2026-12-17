@@ -201,7 +201,7 @@ func topologyEqual(a, b *config.Config) bool {
 // malformed URL fails at validate time instead of the first query.
 func checkDNSUpstreams(cfg *config.Config) error {
 	for name, raw := range cfg.DNS.Upstreams {
-		up, err := dns.NewUpstream(name, raw)
+		up, err := dns.NewUpstream(name, raw, dns.WithMark(cfg.Global.SoMark))
 		if err != nil {
 			return err
 		}

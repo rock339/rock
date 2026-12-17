@@ -119,6 +119,7 @@ global {
   wan_interface: wan
   log_level: info
   dial_mode: domain
+  so_mark: 0x8000000
 }
 
 outbound {
@@ -149,6 +150,13 @@ api {
 }
 ```
 
+`so_mark` defaults to `0x8000000` and must be non-zero: rock marks its own
+outbound sockets (DNS upstreams including DoT/DoH, SOCKS5/Shadowsocks and
+health probes) with it, and the WAN egress hook skips packets carrying the same
+mark, which prevents proxy and DNS loops. Upstreams given as hostnames still
+use the system resolver for the initial lookup; keep a `must_direct` path for
+the local resolver as noted under "Common failures".
+
 Validate before restarting:
 
 ```sh
@@ -159,8 +167,8 @@ sudo systemctl reload rock        # SIGHUP: apply policy, keep listeners
 ```
 
 `reload` rejects `api.listen`, `api.secret`, `api.ui`, `api.config_write`,
-`global.tproxy_port`, `dns.listen` and outbound/group topology changes; those
-need a restart. `rock validate` catches bad rules, DNS upstream URLs and
+`global.tproxy_port`, `global.so_mark`, `dns.listen` and outbound/group topology
+changes; those need a restart. `rock validate` catches bad rules, DNS upstream URLs and
 missing references before the service is touched.
 
 ## Common failures

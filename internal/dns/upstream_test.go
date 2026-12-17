@@ -9,15 +9,18 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"syscall"
 	"testing"
 	"time"
 
 	mdns "github.com/miekg/dns"
+	"golang.org/x/sys/unix"
 )
 
 func answerA(w mdns.ResponseWriter, req *mdns.Msg) {
@@ -154,5 +157,73 @@ func TestDoH(t *testing.T) {
 	}
 	if len(resp.Answer) != 1 || resp.Answer[0].(*mdns.A).A.String() != "8.8.4.4" {
 		t.Fatalf("answers = %+v", resp.Answer)
+	}
+}
+
+func TestUpstreamMarkWiring(t *testing.T) {
+	for _, raw := range []string{
+		"udp://127.0.0.1:53",
+		"tcp://127.0.0.1:53",
+		"tls://127.0.0.1:853",
+		"https://dns.example/dns-query",
+	} {
+		up, err := NewUpstream("marked", raw, WithMark(0x12345))
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		cu, ok := up.(*clientUpstream)
+		if !ok {
+			t.Fatalf("%s: type %T", raw, up)
+		}
+		if cu.dohURL != "" {
+			tr, ok := cu.http.Transport.(*http.Transport)
+			if !ok || tr.DialContext == nil {
+				t.Fatalf("%s: DoH transport has no marked DialContext", raw)
+			}
+		} else if cu.client.Dialer == nil || cu.client.Dialer.Control == nil {
+			t.Fatalf("%s: DNS client dialer has no SO_MARK control", raw)
+		}
+		_ = up.Close()
+	}
+	plain, err := NewUpstream("plain", "udp://127.0.0.1:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cu := plain.(*clientUpstream); cu.client.Dialer != nil {
+		t.Fatal("unmarked upstream should not install a custom dialer")
+	}
+	_ = plain.Close()
+	asis := asisUpstream("127.0.0.1:53", 0x12345)
+	if cu := asis.(*clientUpstream); cu.client.Dialer == nil || cu.client.Dialer.Control == nil {
+		t.Fatal("asis upstream has no SO_MARK control")
+	}
+}
+
+func TestMarkControlSetsSOMARK(t *testing.T) {
+	lc := net.ListenConfig{Control: markControl(0x23456)}
+	pc, err := lc.ListenPacket(context.Background(), "udp", "127.0.0.1:0")
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			t.Skipf("SO_MARK requires CAP_NET_ADMIN: %v", err)
+		}
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	rc, err := pc.(*net.UDPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got int
+	var getErr error
+	if err := rc.Control(func(fd uintptr) {
+		got, getErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if uint32(got) != 0x23456 {
+		t.Fatalf("SO_MARK = %#x, want 0x23456", got)
 	}
 }

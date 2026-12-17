@@ -209,4 +209,20 @@ func TestDefaults(t *testing.T) {
 	if cfg.Global.TPROXYPort != 12345 || cfg.DNS.Mode != "realip" || cfg.API.Listen != "127.0.0.1:9527" {
 		t.Fatalf("defaults = %+v", cfg)
 	}
+	if cfg.Global.SoMark != DefaultSoMark || cfg.Global.SoMark == 0 {
+		t.Fatalf("default so_mark = %#x, want %#x", cfg.Global.SoMark, DefaultSoMark)
+	}
+}
+
+func TestSoMarkMustBeNonZero(t *testing.T) {
+	if _, err := decode(t, "global { so_mark: 0 }\nrouting { fallback: direct }\n"); err == nil || !strings.Contains(err.Error(), "so_mark") {
+		t.Fatalf("so_mark=0 error = %v, want rejection", err)
+	}
+	cfg, err := decode(t, "global { so_mark: 0x1234 }\nrouting { fallback: direct }\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Global.SoMark != 0x1234 {
+		t.Fatalf("so_mark = %#x", cfg.Global.SoMark)
+	}
 }

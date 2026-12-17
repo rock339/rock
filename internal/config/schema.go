@@ -77,6 +77,11 @@ type API struct {
 	AllowAnonymousLoopback bool
 }
 
+// DefaultSoMark marks rock's own outbound sockets so the WAN egress hook
+// skips them. It is non-zero by default: with 0 the kernel cannot tell rock's
+// traffic apart from client traffic and proxy/DNS loops become possible.
+const DefaultSoMark uint32 = 0x8000000
+
 // Defaults returns the documented defaults.
 func Defaults() Config {
 	return Config{
@@ -86,6 +91,7 @@ func Defaults() Config {
 			LogLevel:        "info",
 			DialMode:        "domain",
 			SniffingTimeout: 30 * time.Millisecond,
+			SoMark:          DefaultSoMark,
 			ConnStateSize:   DefaultConnStates(),
 		},
 		DNS: DNS{
@@ -387,6 +393,9 @@ func validateShape(cfg *Config) error {
 	}
 	if cfg.DNS.Mode == "fakeip" {
 		return fmt.Errorf("dns.mode=fakeip is not part of v1 (decision D2); use realip")
+	}
+	if cfg.Global.SoMark == 0 {
+		return fmt.Errorf("global.so_mark must be non-zero: it marks rock's own outbound sockets so the WAN egress hook skips them")
 	}
 	if cfg.API.Secret == "" && !isLoopbackListen(cfg.API.Listen) {
 		return fmt.Errorf("api.secret is required when api.listen %q is not loopback", cfg.API.Listen)

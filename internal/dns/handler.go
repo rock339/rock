@@ -27,8 +27,11 @@ type Handler struct {
 	Upstreams  map[string]Upstream
 	Optimistic time.Duration
 	StaleReply uint32
-	Log        func(format string, args ...any)
-	Now        func() time.Time
+	// Mark is applied as SO_MARK to upstream sockets built by SetUpstreams
+	// and to asis queries, so rock's own DNS traffic skips the egress hook.
+	Mark uint32
+	Log  func(format string, args ...any)
+	Now  func() time.Time
 
 	// OnQuery receives one record per client query (cache hits included).
 	OnQuery func(QueryEvent)
@@ -88,7 +91,7 @@ func (h *Handler) lookupUpstream(name string) Upstream {
 func (h *Handler) SetUpstreams(raw map[string]string) error {
 	next := make(map[string]Upstream, len(raw))
 	for name, url := range raw {
-		up, err := NewUpstream(name, url)
+		up, err := NewUpstream(name, url, WithMark(h.Mark))
 		if err != nil {
 			for _, u := range next {
 				_ = u.Close()
@@ -283,7 +286,7 @@ func (h *Handler) resolveCtx(ctx context.Context, req *mdns.Msg, qname string, q
 		if !dst.IsValid() || dst.Port() == 0 {
 			return nil, 0, pick, fmt.Errorf("asis without a destination (dns.listen needs an explicit upstream fallback)")
 		}
-		up = asisUpstream(dst.String())
+		up = asisUpstream(dst.String(), h.Mark)
 	} else {
 		up = h.lookupUpstream(pick)
 		if up == nil {

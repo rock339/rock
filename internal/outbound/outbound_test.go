@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"golang.org/x/sys/unix"
 )
 
 func echoTCP(t *testing.T) (addr string, closeFn func()) {
@@ -294,6 +297,106 @@ func TestSOCKS5UDP(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for udp reply")
 	}
+}
+
+type syscallConner interface {
+	SyscallConn() (syscall.RawConn, error)
+}
+
+func socketMark(t *testing.T, c syscallConner) uint32 {
+	t.Helper()
+	rc, err := c.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got int
+	var getErr error
+	if err := rc.Control(func(fd uintptr) {
+		got, getErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	return uint32(got)
+}
+
+func TestOutboundMarkWiring(t *testing.T) {
+	if d := NewDirect(0x1a2b3c); d.dialer.Control == nil {
+		t.Fatal("direct dialer has no SO_MARK control")
+	}
+	if d := NewDirect(0); d.dialer.Control != nil {
+		t.Fatal("direct dialer should not install a control without a mark")
+	}
+	s, err := FromURL("socks5://127.0.0.1:1080", Options{Mark: 0x1a2b3c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s5, ok := s.(*SOCKS5); !ok || s5.dialer.Control == nil {
+		t.Fatal("socks5 dialer has no SO_MARK control")
+	}
+}
+
+// TestOutboundSOMark verifies every outbound socket family carries SO_MARK so
+// rock's own traffic bypasses its WAN egress hook.
+func TestOutboundSOMark(t *testing.T) {
+	const mark = 0x1a2b3c
+	// SO_MARK needs CAP_NET_ADMIN; skip on unprivileged test hosts. The
+	// production unit grants it and rock itself requires root.
+	probe := net.ListenConfig{Control: markControl(1)}
+	ppc, err := probe.ListenPacket(context.Background(), "udp", "127.0.0.1:0")
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			t.Skipf("SO_MARK requires CAP_NET_ADMIN: %v", err)
+		}
+		t.Fatal(err)
+	}
+	_ = ppc.Close()
+
+	check := func(name string, c syscallConner) {
+		t.Helper()
+		if got := socketMark(t, c); got != mark {
+			t.Fatalf("%s SO_MARK = %#x, want %#x", name, got, mark)
+		}
+	}
+
+	target, closeEcho := echoTCP(t)
+	defer closeEcho()
+	d := NewDirect(mark)
+	tc, err := d.DialContext(context.Background(), "tcp", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("direct tcp", tc.(syscallConner))
+	_ = tc.Close()
+	pc, err := d.NewPacketConn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("direct udp", pc.(*directPacketConn).conn)
+	_ = pc.Close()
+
+	addr, closeSrv := startSocks5(t, "", "")
+	defer closeSrv()
+	s, err := FromURL("socks5://"+addr, Options{Mark: mark})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := s.DialContext(context.Background(), "tcp", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("socks5 tcp", sc.(syscallConner))
+	_ = sc.Close()
+	spc, err := s.NewPacketConn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s5 := spc.(*socks5PacketConn)
+	check("socks5 udp", s5.conn)
+	check("socks5 control", s5.ctrl.(syscallConner))
+	_ = spc.Close()
 }
 
 // --- Shadowsocks 2022 ---

@@ -364,7 +364,7 @@ func cmdDNS(args []string) int {
 		fmt.Fprintf(os.Stderr, "upstream %q is not defined (asis is only valid inside the relay)\n", pick)
 		return 1
 	}
-	up, err := dns.NewUpstream(pick, raw)
+	up, err := dns.NewUpstream(pick, raw, dns.WithMark(cfg.Global.SoMark))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -481,6 +481,9 @@ func cmdRun(args []string, defaultConfig string) int {
 		}
 		if newCfg.Global.TPROXYPort != cfg.Global.TPROXYPort {
 			return fmt.Errorf("global.tproxy_port changes require a restart")
+		}
+		if newCfg.Global.SoMark != cfg.Global.SoMark {
+			return fmt.Errorf("global.so_mark changes require a restart")
 		}
 		if newCfg.DNS.Listen != cfg.DNS.Listen {
 			return fmt.Errorf("dns.listen changes require a restart")
